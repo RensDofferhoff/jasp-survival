@@ -1,0 +1,22 @@
+{
+  "manifest_version": 1,
+  "name": "jaspSurvivalNeo",
+  "title": "Survival (NEO)",
+  "version": "0.1.0",
+  "runtime": "python",
+  "package": "jasp_survival",
+  "protocol_version": 1,
+  "ui_api": 1,
+  "author": "JASP Team",
+  "maintainer": "JASP Team <info@jasp-stats.org>",
+  "website": "jasp-stats.org",
+  "license": "GPL (>= 2)",
+  "description": "Non-Parametric, Semi-Parametric (Cox PH), Parametric (flexsurv/ALT), Parametric Mixture, and Recurrent Event (ReliaGrowR) survival analyses powered by the NEO Python SDK.",
+  "analyses": [
+    "NonParametricSurvivalAnalysis",
+    "SemiParametricSurvivalAnalysis",
+    "ParametricSurvivalAnalysis",
+    "ParametricMixtureSurvivalAnalysis",
+    "RecurrentEventAnalysis"
+  ]
+}

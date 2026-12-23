@@ -1,0 +1,77 @@
+{
+  "default_dataset": "survival_headless.csv",
+  "analyses": {
+    "NonParametricSurvivalAnalysis": {
+      "options": {
+        "timeToEvent": "Time",
+        "eventStatus": "Event",
+        "eventIndicator": 1,
+        "strata": ["Group"],
+        "censoringSummary": true,
+        "lifeTable": true,
+        "testsLogRank": true,
+        "testsPetoAndPeto": true,
+        "survivalPlot": true
+      }
+    },
+    "SemiParametricSurvivalAnalysis": {
+      "options": {
+        "censoringType": "right",
+        "timeToEvent": "Time",
+        "eventStatus": "Event",
+        "eventIndicator": 1,
+        "covariates": ["Stress"],
+        "factors": ["Group"],
+        "modelFit": true,
+        "coefficientEstimate": true,
+        "proportionalHazardsTable": true,
+        "exportResidualsCoxSnell": true,
+        "exportColumnPrefix": "Cox"
+      }
+    },
+    "ParametricSurvivalAnalysis": {
+      "options": {
+        "censoringType": "right",
+        "timeToEvent": "Time",
+        "eventStatus": "Event",
+        "eventIndicator": 1,
+        "distribution": "weibull",
+        "covariates": ["Stress"],
+        "censoringSummary": true,
+        "probabilityPlot": true,
+        "exportResidualsCoxSnell": true,
+        "exportColumnPrefix": "Param"
+      }
+    },
+    "ParametricMixtureSurvivalAnalysis": {
+      "options": {
+        "censoringType": "right",
+        "timeToEvent": "Time",
+        "eventStatus": "Event",
+        "eventIndicator": 1,
+        "distribution": "weibull",
+        "mixtureComponents": 2,
+        "mixtureMeanAndMedian": true,
+        "mixtureClassification": true,
+        "mixtureComponentPlot": true,
+        "exportMixtureClassificationComponentIndex": true,
+        "exportColumnPrefix": "Mix"
+      }
+    },
+    "RecurrentEventAnalysis": {
+      "options": {
+        "time": "CumTime",
+        "timeType": "cumulative",
+        "eventCount": "Events",
+        "model": "crowAmsaa",
+        "estimationMethod": "mle",
+        "dataSummary": true,
+        "modelSummary": true,
+        "coefficients": true,
+        "fittedModelEquation": true,
+        "exportFittedValuesCumulativeEvents": true,
+        "exportColumnPrefix": "Rec"
+      }
+    }
+  }
+}

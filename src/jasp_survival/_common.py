@@ -1,0 +1,1033 @@
+"""Shared Survival, flexsurv-parity distributions, censoring, KM/Turnbull, and NEO export helpers."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Any, Callable, Mapping, Sequence
+
+import numpy as np
+import polars as pl
+from scipy import integrate, optimize, special, stats
+
+import jasp
+import jasp_graphs as jg
+
+
+# ---------------------------------------------------------------------------
+# QML envelope unwrapping, coercions & D11 helpers
+# ---------------------------------------------------------------------------
+
+
+def unwrap_qml(val: Any) -> Any:
+    """Recursively unwrap JASP QML `{value, types}` / `{value, optionKey}` envelopes."""
+    if isinstance(val, dict):
+        if "value" in val and set(val.keys()).issubset({"value", "types", "optionKey", "scale"}):
+            return unwrap_qml(val["value"])
+        return {k: unwrap_qml(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [unwrap_qml(v) for v in val]
+    return val
+
+
+def coerce_single_str(val: Any) -> str:
+    val = unwrap_qml(val)
+    if val is None:
+        return ""
+    if isinstance(val, list):
+        for item in val:
+            s = coerce_single_str(item)
+            if s:
+                return s
+        return ""
+    return str(val).strip()
+
+
+def coerce_str_list(val: Any) -> list[str]:
+    val = unwrap_qml(val)
+    if val is None or val == "":
+        return []
+    if isinstance(val, str):
+        return [val] if val.strip() else []
+    if isinstance(val, list):
+        out: list[str] = []
+        for item in val:
+            s = coerce_single_str(item)
+            if s:
+                out.append(s)
+        return out
+    return [str(val)]
+
+
+def coerce_float(val: Any, default: float = 0.0) -> float:
+    val = unwrap_qml(val)
+    if val is None or val == "":
+        return default
+    try:
+        v = float(val)
+        return v if math.isfinite(v) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def coerce_int(val: Any, default: int = 0) -> int:
+    val = unwrap_qml(val)
+    if val is None or val == "":
+        return default
+    try:
+        return int(round(float(val)))
+    except (TypeError, ValueError):
+        return default
+
+
+def coerce_ci(val: Any, default: float = 0.95) -> float:
+    v = coerce_float(val, default)
+    if v > 1.0:
+        v = v / 100.0
+    return float(np.clip(v, 0.01, 0.99999))
+
+
+def safe_float(val: Any) -> float | None:
+    if val is None:
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(f):
+        return None
+    if math.isinf(f):
+        return f
+    return f
+
+
+def decode_col(data: jasp.Dataset | None, col: str) -> str:
+    if not col:
+        return ""
+    if data is not None:
+        try:
+            return str(data.display_name(col))
+        except Exception:
+            pass
+    return jg.decode_label(col)
+
+
+def slug(text: str) -> str:
+    return jasp.slug_node_id(text)
+
+
+def col_to_float_array(series: pl.Series) -> np.ndarray:
+    if series.dtype in (
+        pl.Float64, pl.Float32, pl.Int64, pl.Int32, pl.Int16, pl.Int8,
+        pl.UInt64, pl.UInt32, pl.UInt16, pl.UInt8,
+    ):
+        return np.array(series.cast(pl.Float64).to_numpy(writable=False), dtype=np.float64, copy=True)
+    raw = series.cast(pl.Utf8).to_list()
+    out = np.full(len(raw), np.nan, dtype=np.float64)
+    for i, v in enumerate(raw):
+        if v is None:
+            continue
+        s = str(v).strip()
+        if not s:
+            continue
+        try:
+            out[i] = float(s)
+        except ValueError:
+            pass
+    return out
+
+
+def col_to_str_list(series: pl.Series) -> list[str | None]:
+    vals = series.cast(pl.Utf8).to_list()
+    out: list[str | None] = []
+    for v in vals:
+        if v is None:
+            out.append(None)
+        else:
+            s = str(v)
+            out.append(None if s == "" else s)
+    return out
+
+
+def recode_event_indicator(series: pl.Series, indicator: Any) -> np.ndarray:
+    """Recode an event status column against `eventIndicator` (handles int/float/string/bool cleanly)."""
+    ind_str = str(indicator).strip() if indicator is not None else "1"
+    try:
+        ind_num: float | None = float(ind_str)
+    except ValueError:
+        ind_num = None
+
+    raw = series.to_list()
+    out = np.full(len(raw), np.nan, dtype=np.float64)
+    for i, v in enumerate(raw):
+        if v is None:
+            continue
+        if isinstance(v, float) and math.isnan(v):
+            continue
+        if isinstance(v, bool):
+            if ind_str.lower() in ("true", "1", "1.0"):
+                out[i] = 1.0 if v else 0.0
+            elif ind_str.lower() in ("false", "0", "0.0"):
+                out[i] = 1.0 if (not v) else 0.0
+            else:
+                out[i] = 1.0 if str(v) == ind_str else 0.0
+            continue
+        s = str(v).strip()
+        if s == ind_str:
+            out[i] = 1.0
+            continue
+        if ind_num is not None:
+            try:
+                if float(s) == ind_num:
+                    out[i] = 1.0
+                    continue
+            except ValueError:
+                pass
+        out[i] = 0.0
+    return out
+
+
+def is_whole_number(arr: np.ndarray, tol: float = 1e-8) -> bool:
+    return bool(np.all(np.isfinite(arr)) and np.all(np.abs(arr - np.round(arr)) < tol))
+
+
+def resolve_primary_dataset(datasets: jasp.Dataset | Mapping[str, jasp.Dataset] | None) -> jasp.Dataset | None:
+    if datasets is None:
+        return None
+    if isinstance(datasets, jasp.Dataset):
+        return datasets
+    if "data" in datasets:
+        return datasets["data"]
+    return next(iter(datasets.values()), None)
+
+
+# ---------------------------------------------------------------------------
+# Censoring Summary Helper
+# ---------------------------------------------------------------------------
+
+
+def censoring_summary_rows(
+    censoring_type: str,
+    *,
+    event: np.ndarray | None = None,
+    t_start: np.ndarray | None = None,
+    t_end: np.ndarray | None = None,
+    weights: np.ndarray | None = None,
+) -> list[dict[str, Any]]:
+    """Compute Classic JASP `Censoring Summary` table rows."""
+    if censoring_type in ("right", "left", "counting"):
+        assert event is not None
+        w = np.ones(len(event), dtype=np.float64) if weights is None else np.asarray(weights, dtype=np.float64)
+        ev = np.asarray(event, dtype=bool)
+        return [
+            {"type": "Events", "count": int(round(float(np.sum(w[ev]))))},
+            {"type": "Censored", "count": int(round(float(np.sum(w[~ev]))))},
+        ]
+    # interval
+    assert t_start is not None and t_end is not None
+    w = np.ones(len(t_start), dtype=np.float64) if weights is None else np.asarray(weights, dtype=np.float64)
+    left_na = ~np.isfinite(t_start)
+    right_na = ~np.isfinite(t_end)
+    both_fin = (~left_na) & (~right_na)
+    exact = both_fin & (t_start == t_end)
+    interval = both_fin & (t_start != t_end)
+    return [
+        {"type": "Events", "count": int(round(float(np.sum(w[exact]))))},
+        {"type": "Left censored", "count": int(round(float(np.sum(w[left_na & ~right_na]))))},
+        {"type": "Right censored", "count": int(round(float(np.sum(w[right_na & ~left_na]))))},
+        {"type": "Interval censored", "count": int(round(float(np.sum(w[interval]))))},
+    ]
+
+
+# ---------------------------------------------------------------------------
+# NEO Output Column Helper (replaces Classic createJaspColumn)
+# ---------------------------------------------------------------------------
+
+
+def emit_aligned_output_columns(
+    report: jasp.Report,
+    target_dataset: jasp.Dataset,
+    raw_row_ids: Sequence[int],
+    kept_indices: Sequence[int],
+    columns: Sequence[dict[str, Any]],
+) -> list[str]:
+    """Emit row-aligned NEO `output_column` entries onto `target_dataset`.
+
+    Each item in `columns` is `{name: str, values: Sequence[Any], type: "scale"|"nominal"}`.
+    Returns warning messages for any non-finite values replaced with None.
+    """
+    n_orig = len(raw_row_ids)
+    messages: list[str] = []
+    seen_names: set[str] = set()
+
+    for rec in columns:
+        name = str(rec["name"]).strip()
+        if not name or name in seen_names:
+            continue
+        seen_names.add(name)
+        vals = rec["values"]
+        col_type = "nominal" if rec.get("type") == "nominal" else "scale"
+        if len(vals) != len(kept_indices):
+            messages.append(f"{name}: length mismatch aligning exported values.")
+            continue
+
+        aligned: list[Any] = [None] * n_orig
+        had_nonfinite = False
+        for pos, orig_idx in enumerate(kept_indices):
+            v = vals[pos]
+            if col_type == "nominal":
+                aligned[orig_idx] = None if v is None else str(v)
+            else:
+                if v is None:
+                    aligned[orig_idx] = None
+                else:
+                    fv = float(v)
+                    if math.isfinite(fv):
+                        aligned[orig_idx] = fv
+                    else:
+                        aligned[orig_idx] = None
+                        had_nonfinite = True
+
+        if had_nonfinite:
+            messages.append(f"{name}: non-finite values were exported as missing.")
+
+        report.output_column(
+            slug(f"export_{name}"),
+            name=name,
+            values=aligned,
+            target=target_dataset,
+            row_ids=list(raw_row_ids),
+            column_type=col_type,  # type: ignore[arg-type]
+            commit="auto",
+        )
+    return messages
+
+
+# ---------------------------------------------------------------------------
+# All 10 flexsurv Parametric Survival Distributions (Exact Parity)
+# ---------------------------------------------------------------------------
+
+QML_TO_FLEXSURV: dict[str, str] = {
+    "exponential": "exp",
+    "exp": "exp",
+    "weibull": "weibull",
+    "logNormal": "lnorm",
+    "lnorm": "lnorm",
+    "logLogistic": "llogis",
+    "llogis": "llogis",
+    "gamma": "gamma",
+    "gompertz": "gompertz",
+    "generalizedGamma": "gengamma",
+    "gengamma": "gengamma",
+    "generalizedGammaOriginal": "gengamma.orig",
+    "gengamma.orig": "gengamma.orig",
+    "generalizedF": "genf",
+    "genf": "genf",
+    "generalizedFOriginal": "genf.orig",
+    "genf.orig": "genf.orig",
+}
+
+FLEXSURV_DISPLAY_NAMES: dict[str, str] = {
+    "exp": "Exponential",
+    "weibull": "Weibull",
+    "lnorm": "Log-normal",
+    "llogis": "Log-logistic",
+    "gamma": "Gamma",
+    "gompertz": "Gompertz",
+    "gengamma": "Generalized gamma",
+    "gengamma.orig": "Generalized gamma (original)",
+    "genf": "Generalized F",
+    "genf.orig": "Generalized F (original)",
+}
+
+FLEXSURV_SHORT_CODES: dict[str, str] = {
+    "exp": "EXP",
+    "gamma": "GA",
+    "gengamma": "GG",
+    "gengamma.orig": "GGO",
+    "genf": "GF",
+    "genf.orig": "GFO",
+    "gompertz": "GO",
+    "llogis": "LL",
+    "lnorm": "LN",
+    "weibull": "WB",
+}
+
+
+@dataclass(frozen=True)
+class DistSpec:
+    """flexsurv distribution specification (exact parameter names, location param, and transforms)."""
+
+    name: str
+    display_name: str
+    pars: tuple[str, ...]
+    location: str
+    transforms: tuple[str, ...]  # "log" or "identity" per parameter
+
+
+DIST_SPECS: dict[str, DistSpec] = {
+    "exp": DistSpec("exp", "Exponential", ("rate",), "rate", ("log",)),
+    "weibull": DistSpec("weibull", "Weibull", ("shape", "scale"), "scale", ("log", "log")),
+    "lnorm": DistSpec("lnorm", "Log-normal", ("meanlog", "sdlog"), "meanlog", ("identity", "log")),
+    "llogis": DistSpec("llogis", "Log-logistic", ("shape", "scale"), "scale", ("log", "log")),
+    "gamma": DistSpec("gamma", "Gamma", ("shape", "rate"), "rate", ("log", "log")),
+    "gompertz": DistSpec("gompertz", "Gompertz", ("shape", "rate"), "rate", ("identity", "log")),
+    "gengamma": DistSpec("gengamma", "Generalized gamma", ("mu", "sigma", "Q"), "mu", ("identity", "log", "identity")),
+    "gengamma.orig": DistSpec("gengamma.orig", "Generalized gamma (original)", ("shape", "scale", "k"), "scale", ("log", "log", "log")),
+    "genf": DistSpec("genf", "Generalized F", ("mu", "sigma", "Q", "P"), "mu", ("identity", "log", "identity", "log")),
+    "genf.orig": DistSpec("genf.orig", "Generalized F (original)", ("mu", "sigma", "s1", "s2"), "mu", ("identity", "log", "log", "log")),
+}
+
+
+def param_to_unconstrained(val: float | np.ndarray, transform: str) -> Any:
+    if transform == "log":
+        return np.log(np.maximum(val, 1e-300))
+    return val
+
+
+def unconstrained_to_param(val: float | np.ndarray, transform: str) -> Any:
+    if transform == "log":
+        return np.exp(np.clip(val, -50.0, 50.0))
+    return val
+
+
+def _safe_log1mexp(log_p: np.ndarray) -> np.ndarray:
+    """Compute log(1 - exp(log_p)) stably for log_p <= 0."""
+    lp = np.minimum(np.asarray(log_p, dtype=np.float64), 0.0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        out = np.where(
+            lp < -math.log(2.0),
+            np.log1p(-np.exp(lp)),
+            np.log(np.maximum(-np.expm1(lp), 1e-300)),
+        )
+    return out
+
+
+def _gengamma_log_eval(
+    t: np.ndarray, mu: np.ndarray, sigma: np.ndarray, Q: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Exact Prentice (1974) Generalized Gamma (flexsurv::dgengamma/pgengamma): returns (logpdf, logcdf, logsf)."""
+    lt = np.log(np.maximum(t, 1e-300))
+    w = (lt - mu) / sigma
+    q_arr = np.broadcast_to(Q, lt.shape).astype(np.float64)
+    s_arr = np.broadcast_to(sigma, lt.shape).astype(np.float64)
+    mu_arr = np.broadcast_to(mu, lt.shape).astype(np.float64)
+
+    logpdf = np.empty_like(lt)
+    logcdf = np.empty_like(lt)
+    logsf = np.empty_like(lt)
+
+    near_zero = np.abs(q_arr) < 1e-6
+    if np.any(near_zero):
+        # Limit Q -> 0 is Log-Normal(mu, sigma)
+        wz = w[near_zero]
+        logpdf[near_zero] = -lt[near_zero] - np.log(s_arr[near_zero]) - 0.5 * math.log(2.0 * math.pi) - 0.5 * (wz ** 2)
+        logcdf[near_zero] = stats.norm.logcdf(wz)
+        logsf[near_zero] = stats.norm.logsf(wz)
+
+    nz = ~near_zero
+    if np.any(nz):
+        qn = q_arr[nz]
+        sn = s_arr[nz]
+        wn = w[nz]
+        ltn = lt[nz]
+        k = 1.0 / (qn ** 2)
+        # u = k * exp(Q * w)
+        qw = np.clip(qn * wn, -500.0, 500.0)
+        log_u = np.log(k) + qw
+        u = np.exp(np.clip(log_u, -500.0, 500.0))
+        logpdf[nz] = (
+            np.log(np.abs(qn))
+            + k * np.log(k)
+            + k * qw
+            - u
+            - special.gammaln(k)
+            - ltn
+            - np.log(sn)
+        )
+        # CDF: if Q > 0 -> P(k, u) = gammainc(k, u); if Q < 0 -> Q(k, u) = gammaincc(k, u)
+        gamma_cdf = special.gammainc(k, u)
+        gamma_sf = special.gammaincc(k, u)
+        cdf_nz = np.where(qn > 0.0, gamma_cdf, gamma_sf)
+        sf_nz = np.where(qn > 0.0, gamma_sf, gamma_cdf)
+        logcdf[nz] = np.log(np.clip(cdf_nz, 1e-300, 1.0))
+        logsf[nz] = np.log(np.clip(sf_nz, 1e-300, 1.0))
+
+    return logpdf, logcdf, logsf
+
+
+def _genf_orig_log_eval(
+    t: np.ndarray, mu: np.ndarray, sigma: np.ndarray, s1: np.ndarray, s2: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Exact flexsurv::dgenf.orig/pgenf.orig: log(T) = mu + sigma * log(F_{2*s1, 2*s2})."""
+    lt = np.log(np.maximum(t, 1e-300))
+    w = (lt - mu) / sigma
+    s1_a = np.broadcast_to(s1, lt.shape).astype(np.float64)
+    s2_a = np.broadcast_to(s2, lt.shape).astype(np.float64)
+    sig_a = np.broadcast_to(sigma, lt.shape).astype(np.float64)
+
+    # e = (s1 / s2) * exp(w); z = e / (1 + e) = expit(w + log(s1/s2)) ~ Beta(s1, s2)
+    eta = np.clip(w + np.log(s1_a / s2_a), -500.0, 500.0)
+    # log(z) = -log1p(exp(-eta)), log(1-z) = -log1p(exp(eta))
+    log_z = -np.logaddexp(0.0, -eta)
+    log_1mz = -np.logaddexp(0.0, eta)
+    logpdf = (
+        s1_a * log_z
+        + s2_a * log_1mz
+        - special.betaln(s1_a, s2_a)
+        - lt
+        - np.log(sig_a)
+    )
+    z = special.expit(eta)
+    cdf_v = special.betainc(s1_a, s2_a, z)
+    sf_v = special.betainc(s2_a, s1_a, 1.0 - z)
+    return logpdf, np.log(np.clip(cdf_v, 1e-300, 1.0)), np.log(np.clip(sf_v, 1e-300, 1.0))
+
+
+def _genf_log_eval(
+    t: np.ndarray, mu: np.ndarray, sigma: np.ndarray, Q: np.ndarray, P: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Exact Prentice (1975) Generalized F (`flexsurv::dgenf/pgenf`): delta = sqrt(Q^2 + 2*P)."""
+    lt = np.log(np.maximum(t, 1e-300))
+    q_a = np.broadcast_to(Q, lt.shape).astype(np.float64)
+    p_a = np.broadcast_to(P, lt.shape).astype(np.float64)
+    mu_a = np.broadcast_to(mu, lt.shape).astype(np.float64)
+    sig_a = np.broadcast_to(sigma, lt.shape).astype(np.float64)
+
+    # When P -> 0, genf reduces exactly to gengamma(mu, sigma, Q)
+    near_gg = p_a < 1e-7
+    if np.all(near_gg):
+        return _gengamma_log_eval(t, mu_a, sig_a, q_a)
+
+    logpdf = np.empty_like(lt)
+    logcdf = np.empty_like(lt)
+    logsf = np.empty_like(lt)
+
+    if np.any(near_gg):
+        lp, lc, ls = _gengamma_log_eval(t[near_gg], mu_a[near_gg], sig_a[near_gg], q_a[near_gg])
+        logpdf[near_gg], logcdf[near_gg], logsf[near_gg] = lp, lc, ls
+
+    nz = ~near_gg
+    if np.any(nz):
+        qn = q_a[nz]
+        pn = p_a[nz]
+        delta = np.sqrt(qn ** 2 + 2.0 * pn)
+        s1 = 2.0 / (qn ** 2 + 2.0 * pn + qn * delta)
+        s2 = 2.0 / (qn ** 2 + 2.0 * pn - qn * delta)
+        # w_orig = delta * (lt - mu) / sigma -> sigma_orig = sigma / delta
+        lp, lc, ls = _genf_orig_log_eval(t[nz], mu_a[nz], sig_a[nz] / delta, s1, s2)
+        logpdf[nz], logcdf[nz], logsf[nz] = lp, lc, ls
+
+    return logpdf, logcdf, logsf
+
+
+def flexsurv_eval(
+    dist: str,
+    t: np.ndarray | float,
+    params: Mapping[str, float | np.ndarray],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Evaluate exact `(logpdf, logcdf, logsf)` for any of the 10 flexsurv distributions.
+
+    Supports scalar or vectorized per-observation parameter arrays.
+    """
+    t_arr = np.asarray(t, dtype=np.float64)
+    scalar = t_arr.ndim == 0
+    if scalar:
+        t_arr = t_arr.reshape(1)
+    pos = np.maximum(t_arr, 1e-300)
+
+    if dist == "exp":
+        rate = np.asarray(params["rate"], dtype=np.float64)
+        logpdf = np.log(np.maximum(rate, 1e-300)) - rate * pos
+        logsf = -rate * pos
+        logcdf = _safe_log1mexp(logsf)
+    elif dist == "weibull":
+        shape = np.asarray(params["shape"], dtype=np.float64)
+        scale = np.asarray(params["scale"], dtype=np.float64)
+        lz = np.log(pos) - np.log(np.maximum(scale, 1e-300))
+        z_sh = np.exp(np.clip(shape * lz, -500.0, 500.0))
+        logpdf = np.log(np.maximum(shape, 1e-300)) - np.log(np.maximum(scale, 1e-300)) + (shape - 1.0) * lz - z_sh
+        logsf = -z_sh
+        logcdf = _safe_log1mexp(logsf)
+    elif dist == "lnorm":
+        mu = np.asarray(params["meanlog"], dtype=np.float64)
+        sd = np.asarray(params["sdlog"], dtype=np.float64)
+        lt = np.log(pos)
+        z = (lt - mu) / np.maximum(sd, 1e-300)
+        logpdf = -lt - np.log(np.maximum(sd, 1e-300)) - 0.5 * math.log(2.0 * math.pi) - 0.5 * (z ** 2)
+        logcdf = stats.norm.logcdf(z)
+        logsf = stats.norm.logsf(z)
+    elif dist == "llogis":
+        shape = np.asarray(params["shape"], dtype=np.float64)
+        scale = np.asarray(params["scale"], dtype=np.float64)
+        lz = np.log(pos) - np.log(np.maximum(scale, 1e-300))
+        u = np.clip(shape * lz, -500.0, 500.0)
+        # log(1 + exp(u)) = logaddexp(0, u)
+        l1pe = np.logaddexp(0.0, u)
+        logpdf = np.log(np.maximum(shape, 1e-300)) - np.log(np.maximum(scale, 1e-300)) + (shape - 1.0) * lz - 2.0 * l1pe
+        logsf = -l1pe
+        logcdf = -np.logaddexp(0.0, -u)
+    elif dist == "gamma":
+        shape = np.asarray(params["shape"], dtype=np.float64)
+        rate = np.asarray(params["rate"], dtype=np.float64)
+        sc = 1.0 / np.maximum(rate, 1e-300)
+        logpdf = stats.gamma.logpdf(pos, a=shape, scale=sc)
+        logcdf = stats.gamma.logcdf(pos, a=shape, scale=sc)
+        logsf = stats.gamma.logsf(pos, a=shape, scale=sc)
+    elif dist == "gompertz":
+        shape = np.broadcast_to(np.asarray(params["shape"], dtype=np.float64), pos.shape)
+        rate = np.broadcast_to(np.asarray(params["rate"], dtype=np.float64), pos.shape)
+        a = shape
+        b = np.maximum(rate, 1e-300)
+        # Cumulative hazard H(t) = (b / a) * (exp(a*t) - 1) for a != 0, b * t for a == 0
+        at = np.clip(a * pos, -500.0, 500.0)
+        near_zero = np.abs(a) < 1e-8
+        H = np.where(near_zero, b * pos, (b / np.where(near_zero, 1.0, a)) * np.expm1(at))
+        H = np.maximum(H, 0.0)
+        logpdf = np.log(b) + at - H
+        logsf = -H
+        logcdf = _safe_log1mexp(logsf)
+    elif dist == "gengamma":
+        logpdf, logcdf, logsf = _gengamma_log_eval(
+            pos,
+            np.asarray(params["mu"], dtype=np.float64),
+            np.asarray(params["sigma"], dtype=np.float64),
+            np.asarray(params["Q"], dtype=np.float64),
+        )
+    elif dist == "gengamma.orig":
+        # Stacy (1962): shape=b, scale=a, k=k -> u = (t/a)^b ~ Gamma(k, 1)
+        b = np.asarray(params["shape"], dtype=np.float64)
+        a = np.asarray(params["scale"], dtype=np.float64)
+        k = np.asarray(params["k"], dtype=np.float64)
+        lz = np.log(pos) - np.log(np.maximum(a, 1e-300))
+        bu = np.clip(b * lz, -500.0, 500.0)
+        u = np.exp(bu)
+        logpdf = np.log(np.maximum(b, 1e-300)) - special.gammaln(k) + k * bu - u - np.log(pos)
+        logcdf = np.log(np.clip(special.gammainc(k, u), 1e-300, 1.0))
+        logsf = np.log(np.clip(special.gammaincc(k, u), 1e-300, 1.0))
+    elif dist == "genf":
+        logpdf, logcdf, logsf = _genf_log_eval(
+            pos,
+            np.asarray(params["mu"], dtype=np.float64),
+            np.asarray(params["sigma"], dtype=np.float64),
+            np.asarray(params["Q"], dtype=np.float64),
+            np.asarray(params["P"], dtype=np.float64),
+        )
+    elif dist == "genf.orig":
+        logpdf, logcdf, logsf = _genf_orig_log_eval(
+            pos,
+            np.asarray(params["mu"], dtype=np.float64),
+            np.asarray(params["sigma"], dtype=np.float64),
+            np.asarray(params["s1"], dtype=np.float64),
+            np.asarray(params["s2"], dtype=np.float64),
+        )
+    else:
+        raise ValueError(f"Unknown flexsurv distribution: {dist}")
+
+    # Handle t <= 0 cleanly
+    le0 = t_arr <= 0.0
+    if np.any(le0):
+        logpdf = np.where(le0, -np.inf, logpdf)
+        logcdf = np.where(le0, -np.inf, logcdf)
+        logsf = np.where(le0, 0.0, logsf)
+
+    if scalar:
+        return logpdf[0:1], logcdf[0:1], logsf[0:1]
+    return logpdf, logcdf, logsf
+
+
+def flexsurv_ppf(dist: str, p: np.ndarray | float, params: Mapping[str, float]) -> np.ndarray:
+    """Exact quantile function `F^{-1}(p)` for all 10 flexsurv distributions."""
+    p_arr = np.clip(np.asarray(p, dtype=np.float64), 1e-15, 1.0 - 1e-15)
+    scalar = p_arr.ndim == 0
+    if scalar:
+        p_arr = p_arr.reshape(1)
+
+    if dist == "exp":
+        q = -np.log1p(-p_arr) / float(params["rate"])
+    elif dist == "weibull":
+        q = float(params["scale"]) * ((-np.log1p(-p_arr)) ** (1.0 / float(params["shape"])))
+    elif dist == "lnorm":
+        q = np.exp(float(params["meanlog"]) + float(params["sdlog"]) * stats.norm.ppf(p_arr))
+    elif dist == "llogis":
+        q = float(params["scale"]) * ((p_arr / (1.0 - p_arr)) ** (1.0 / float(params["shape"])))
+    elif dist == "gamma":
+        q = stats.gamma.ppf(p_arr, a=float(params["shape"]), scale=1.0 / float(params["rate"]))
+    elif dist == "gompertz":
+        a = float(params["shape"])
+        b = float(params["rate"])
+        h = -np.log1p(-p_arr)
+        if abs(a) < 1e-8:
+            q = h / b
+        else:
+            arg = 1.0 + (a * h) / b
+            q = np.where(arg > 0.0, np.log(np.maximum(arg, 1e-300)) / a, np.inf)
+    elif dist == "gengamma":
+        mu = float(params["mu"])
+        sigma = float(params["sigma"])
+        Q = float(params["Q"])
+        if abs(Q) < 1e-6:
+            q = np.exp(mu + sigma * stats.norm.ppf(p_arr))
+        else:
+            k = 1.0 / (Q * Q)
+            u = special.gammaincinv(k, p_arr) if Q > 0.0 else special.gammainccinv(k, p_arr)
+            w = (np.log(np.maximum(u, 1e-300)) - math.log(k)) / Q
+            q = np.exp(np.clip(mu + sigma * w, -500.0, 500.0))
+    elif dist == "gengamma.orig":
+        b = float(params["shape"])
+        a = float(params["scale"])
+        k = float(params["k"])
+        u = special.gammaincinv(k, p_arr)
+        q = a * (u ** (1.0 / b))
+    elif dist == "genf":
+        mu = float(params["mu"])
+        sigma = float(params["sigma"])
+        Q = float(params["Q"])
+        P = float(params["P"])
+        if P < 1e-7:
+            return flexsurv_ppf("gengamma", p_arr[0] if scalar else p_arr, {"mu": mu, "sigma": sigma, "Q": Q})
+        delta = math.sqrt(Q * Q + 2.0 * P)
+        s1 = 2.0 / (Q * Q + 2.0 * P + Q * delta)
+        s2 = 2.0 / (Q * Q + 2.0 * P - Q * delta)
+        z = special.betaincinv(s1, s2, p_arr)
+        eta = np.log(np.maximum(z, 1e-300) / np.maximum(1.0 - z, 1e-300))
+        w = eta - math.log(s1 / s2)
+        q = np.exp(np.clip(mu + (sigma / delta) * w, -500.0, 500.0))
+    elif dist == "genf.orig":
+        mu = float(params["mu"])
+        sigma = float(params["sigma"])
+        s1 = float(params["s1"])
+        s2 = float(params["s2"])
+        z = special.betaincinv(s1, s2, p_arr)
+        eta = np.log(np.maximum(z, 1e-300) / np.maximum(1.0 - z, 1e-300))
+        w = eta - math.log(s1 / s2)
+        q = np.exp(np.clip(mu + sigma * w, -500.0, 500.0))
+    else:
+        raise ValueError(f"Unknown flexsurv distribution: {dist}")
+
+    return q
+
+
+def flexsurv_mean(dist: str, params: Mapping[str, float]) -> float:
+    """Exact mean survival time E[T] (Inf when undefined, matching flexsurv::mean_*)."""
+    if dist == "exp":
+        return 1.0 / float(params["rate"])
+    if dist == "weibull":
+        return float(params["scale"]) * math.gamma(1.0 + 1.0 / float(params["shape"]))
+    if dist == "lnorm":
+        return math.exp(float(params["meanlog"]) + 0.5 * (float(params["sdlog"]) ** 2))
+    if dist == "llogis":
+        sh = float(params["shape"])
+        sc = float(params["scale"])
+        if sh <= 1.0:
+            return float("inf")
+        b = math.pi / sh
+        return sc * b / math.sin(b)
+    if dist == "gamma":
+        return float(params["shape"]) / float(params["rate"])
+    if dist == "gompertz":
+        a = float(params["shape"])
+        b = float(params["rate"])
+        if a < 0.0:
+            return float("inf")  # improper survival fraction exp(b/a) > 0
+        if abs(a) < 1e-8:
+            return 1.0 / b
+        # E[T] = (1/a) * exp(b/a) * E_1(b/a)
+        val, _ = integrate.quad(lambda x: math.exp(float(flexsurv_eval(dist, x, params)[2][0])), 0.0, np.inf, limit=200)
+        return float(val)
+    if dist == "gengamma":
+        mu, sigma, Q = float(params["mu"]), float(params["sigma"]), float(params["Q"])
+        if abs(Q) < 1e-6:
+            return math.exp(mu + 0.5 * sigma * sigma)
+        if Q < 0.0:
+            return float("inf")
+        k = 1.0 / (Q * Q)
+        return math.exp(mu + special.gammaln(k + sigma / Q) - special.gammaln(k) - (sigma / Q) * math.log(k))
+    if dist == "gengamma.orig":
+        b, a, k = float(params["shape"]), float(params["scale"]), float(params["k"])
+        return a * math.exp(special.gammaln(k + 1.0 / b) - special.gammaln(k))
+    # genf / genf.orig: closed-form beta moment when s2 > sigma/delta (else Inf)
+    if dist == "genf":
+        mu, sigma, Q, P = float(params["mu"]), float(params["sigma"]), float(params["Q"]), float(params["P"])
+        if P < 1e-7:
+            return flexsurv_mean("gengamma", {"mu": mu, "sigma": sigma, "Q": Q})
+        delta = math.sqrt(Q * Q + 2.0 * P)
+        s1 = 2.0 / (Q * Q + 2.0 * P + Q * delta)
+        s2 = 2.0 / (Q * Q + 2.0 * P - Q * delta)
+        sig_o = sigma / delta
+        if s2 <= sig_o:
+            return float("inf")
+        return math.exp(mu + sig_o * math.log(s2 / s1) + special.betaln(s1 + sig_o, s2 - sig_o) - special.betaln(s1, s2))
+    if dist == "genf.orig":
+        mu, sigma, s1, s2 = float(params["mu"]), float(params["sigma"]), float(params["s1"]), float(params["s2"])
+        if s2 <= sigma:
+            return float("inf")
+        return math.exp(mu + sigma * math.log(s2 / s1) + special.betaln(s1 + sigma, s2 - sigma) - special.betaln(s1, s2))
+    raise ValueError(f"Unknown distribution: {dist}")
+
+
+def flexsurv_rmst(dist: str, t: float, params: Mapping[str, float]) -> float:
+    """Restricted mean survival time int_0^t S(u) du via adaptive quadrature."""
+    if t <= 0.0 or not math.isfinite(t):
+        return 0.0 if t <= 0.0 else flexsurv_mean(dist, params)
+    val, _ = integrate.quad(
+        lambda u: math.exp(float(flexsurv_eval(dist, u, params)[2][0])),
+        0.0,
+        float(t),
+        epsrel=1e-9,
+        epsabs=1e-11,
+        limit=200,
+    )
+    return float(val)
+
+
+def censored_loglik_per_obs(
+    dist: str,
+    params: Mapping[str, float | np.ndarray],
+    censoring_type: str,
+    *,
+    t1: np.ndarray,
+    t2: np.ndarray | None = None,
+    event: np.ndarray | None = None,
+) -> np.ndarray:
+    """Per-observation log-likelihood contribution for right, left, interval, or counting censoring."""
+    if censoring_type == "right":
+        assert event is not None
+        lp, _, ls = flexsurv_eval(dist, t1, params)
+        return np.where(event.astype(bool), lp, ls)
+
+    if censoring_type == "left":
+        assert event is not None
+        lp, lc, _ = flexsurv_eval(dist, t1, params)
+        return np.where(event.astype(bool), lp, lc)
+
+    if censoring_type == "counting":
+        assert t2 is not None and event is not None
+        lp2, _, ls2 = flexsurv_eval(dist, t2, params)
+        _, _, ls1 = flexsurv_eval(dist, np.maximum(t1, 0.0), params)
+        # Truncated at t1: log(f(t2)/S(t1)) for events, log(S(t2)/S(t1)) for censored
+        num = np.where(event.astype(bool), lp2, ls2)
+        return num - np.where(t1 > 0.0, ls1, 0.0)
+
+    if censoring_type == "interval":
+        assert t2 is not None
+        left_fin = np.isfinite(t1)
+        right_fin = np.isfinite(t2)
+        ll = np.full(len(t1), -1e10, dtype=np.float64)
+        # Exact events: t1 == t2
+        exact = left_fin & right_fin & (t1 == t2)
+        if np.any(exact):
+            sub_p = {k: (v[exact] if np.ndim(v) > 0 else v) for k, v in params.items()}
+            ll[exact] = flexsurv_eval(dist, t1[exact], sub_p)[0]
+        # Right censored: t1 finite, t2 NA
+        rc = left_fin & (~right_fin)
+        if np.any(rc):
+            sub_p = {k: (v[rc] if np.ndim(v) > 0 else v) for k, v in params.items()}
+            ll[rc] = flexsurv_eval(dist, t1[rc], sub_p)[2]
+        # Left censored: t1 NA, t2 finite
+        lc = (~left_fin) & right_fin
+        if np.any(lc):
+            sub_p = {k: (v[lc] if np.ndim(v) > 0 else v) for k, v in params.items()}
+            ll[lc] = flexsurv_eval(dist, t2[lc], sub_p)[1]
+        # Interval censored: t1 < t2 both finite -> log(S(t1) - S(t2)) = ls1 + log(1 - exp(ls2 - ls1))
+        ic = left_fin & right_fin & (t1 < t2)
+        if np.any(ic):
+            sub_p = {k: (v[ic] if np.ndim(v) > 0 else v) for k, v in params.items()}
+            _, lc1, ls1 = flexsurv_eval(dist, t1[ic], sub_p)
+            _, lc2, ls2 = flexsurv_eval(dist, t2[ic], sub_p)
+            # Use max precision branch: S(t1) - S(t2) when small CDF, or F(t2) - F(t1) when small SF
+            diff_sf = ls1 + _safe_log1mexp(np.minimum(ls2 - ls1, -1e-16))
+            diff_cdf = lc2 + _safe_log1mexp(np.minimum(lc1 - lc2, -1e-16))
+            ll[ic] = np.where(ls1 > lc2, diff_cdf, diff_sf)
+        return ll
+
+    raise ValueError(f"Unknown censoring_type: {censoring_type}")
+
+
+# ---------------------------------------------------------------------------
+# Kaplan-Meier, Nelson-Aalen & Turnbull (Interval-Censored NPMLE) Estimators
+# ---------------------------------------------------------------------------
+
+
+def kaplan_meier_fit(
+    time: np.ndarray,
+    event: np.ndarray,
+    weights: np.ndarray | None = None,
+    entry: np.ndarray | None = None,
+    ci_level: float = 0.95,
+    conf_type: str = "log",
+    estimator: str = "kaplan-meier",
+) -> dict[str, np.ndarray]:
+    """Exact Kaplan-Meier / Fleming-Harrington / Nelson-Aalen estimator (with optional left-truncation & weights)."""
+    t = np.asarray(time, dtype=np.float64)
+    ev = np.asarray(event, dtype=bool)
+    w = np.ones(len(t), dtype=np.float64) if weights is None else np.asarray(weights, dtype=np.float64)
+    t0 = np.full(len(t), -np.inf, dtype=np.float64) if entry is None else np.asarray(entry, dtype=np.float64)
+
+    uniq_t = np.unique(t)
+    uniq_t.sort()
+    n_t = len(uniq_t)
+    n_risk = np.zeros(n_t, dtype=np.float64)
+    n_event = np.zeros(n_t, dtype=np.float64)
+    n_censor = np.zeros(n_t, dtype=np.float64)
+    surv = np.ones(n_t, dtype=np.float64)
+    cumhaz = np.zeros(n_t, dtype=np.float64)
+    std_err = np.zeros(n_t, dtype=np.float64)
+    ch_se = np.zeros(n_t, dtype=np.float64)
+
+    s_cur = 1.0
+    h_cur = 0.0
+    gw_sum = 0.0
+    na_var = 0.0
+
+    for i, ti in enumerate(uniq_t):
+        at_risk = (t0 < ti) & (t >= ti)
+        nr = float(np.sum(w[at_risk]))
+        at_ti = t == ti
+        ne = float(np.sum(w[at_ti & ev]))
+        nc = float(np.sum(w[at_ti & (~ev)]))
+        n_risk[i] = nr
+        n_event[i] = ne
+        n_censor[i] = nc
+
+        if nr > 0.0 and ne > 0.0:
+            if estimator == "fleming-harrington":
+                dh = ne / nr
+                h_cur += dh
+                s_cur = math.exp(-h_cur)
+            else:
+                s_cur *= max(0.0, 1.0 - ne / nr)
+                h_cur += ne / nr
+            if nr > ne:
+                gw_sum += ne / (nr * (nr - ne))
+            else:
+                gw_sum = float("inf")
+            na_var += ne / (nr * nr)
+        surv[i] = s_cur
+        cumhaz[i] = h_cur
+        std_err[i] = s_cur * math.sqrt(gw_sum) if (s_cur > 0.0 and math.isfinite(gw_sum)) else (0.0 if s_cur == 0.0 else float("nan"))
+        ch_se[i] = math.sqrt(na_var)
+
+    # Confidence intervals (matching R survival::survfit conf.type: log, plain, log-log)
+    z = float(stats.norm.ppf(0.5 + ci_level / 2.0))
+    lower = np.full(n_t, np.nan, dtype=np.float64)
+    upper = np.full(n_t, np.nan, dtype=np.float64)
+    for i in range(n_t):
+        s_i = surv[i]
+        se_i = std_err[i]
+        if s_i <= 0.0:
+            lower[i] = np.nan
+            upper[i] = np.nan
+        elif s_i >= 1.0 or not math.isfinite(se_i) or se_i == 0.0:
+            lower[i] = 1.0 if s_i >= 1.0 else np.nan
+            upper[i] = 1.0 if s_i >= 1.0 else np.nan
+        elif conf_type == "plain":
+            lower[i] = max(0.0, s_i - z * se_i)
+            upper[i] = min(1.0, s_i + z * se_i)
+        elif conf_type == "log-log":
+            if s_i < 1.0:
+                se_ll = se_i / (s_i * abs(math.log(s_i)))
+                lower[i] = s_i ** math.exp(z * se_ll)
+                upper[i] = s_i ** math.exp(-z * se_ll)
+        else:  # R survival default: "log"
+            se_log = se_i / s_i
+            lower[i] = max(0.0, s_i * math.exp(-z * se_log))
+            upper[i] = min(1.0, s_i * math.exp(z * se_log))
+
+    return {
+        "time": uniq_t,
+        "n_risk": n_risk,
+        "n_event": n_event,
+        "n_censor": n_censor,
+        "surv": surv,
+        "std_err": std_err,
+        "lower": lower,
+        "upper": upper,
+        "cumhaz": cumhaz,
+        "cumhaz_se": ch_se,
+    }
+
+
+def turnbull_fit(
+    left: np.ndarray,
+    right: np.ndarray,
+    weights: np.ndarray | None = None,
+    max_iter: int = 1000,
+    tol: float = 1e-9,
+) -> dict[str, np.ndarray]:
+    """Turnbull (1976) EM NPMLE for general interval/left/right/exact censored survival data."""
+    L = np.where(np.isfinite(left), left, 0.0).astype(np.float64)
+    R = np.where(np.isfinite(right), right, np.inf).astype(np.float64)
+    w = np.ones(len(L), dtype=np.float64) if weights is None else np.asarray(weights, dtype=np.float64)
+
+    # Construct Turnbull equivalence intervals [q_j, p_j]
+    # Exact events L == R have left endpoint L (closed) and right endpoint R (closed)
+    # Mark points: (val, is_right): left endpoints sorted before right at same value except exact
+    pts_left = sorted(set(L[np.isfinite(L)].tolist()))
+    pts_right = sorted(set(R[np.isfinite(R)].tolist()))
+    all_pts = sorted(set(pts_left + pts_right))
+    if not all_pts:
+        return {"left": np.array([]), "right": np.array([]), "time": np.array([]), "surv": np.array([]), "prob": np.array([])}
+
+    # Build elementary intervals: exact points + open/half-open consecutive gaps
+    intervals: list[tuple[float, float]] = []
+    exact_vals = sorted(set(L[L == R].tolist()))
+    for v in exact_vals:
+        intervals.append((v, v))
+    for i in range(len(all_pts) - 1):
+        a, b = all_pts[i], all_pts[i + 1]
+        if a < b:
+            intervals.append((a, b))
+    # Plus tail interval [max_pt, inf) if any right-censored beyond max
+    max_fin = max(all_pts)
+    if np.any(np.isinf(R)):
+        intervals.append((max_fin, float("inf")))
+    intervals.sort(key=lambda x: (x[0], x[1]))
+
+    # Keep only intervals that are subset of at least one observation's [L_i, R_i]
+    m = len(intervals)
+    n = len(L)
+    alpha = np.zeros((n, m), dtype=np.float64)
+    for j, (q, p) in enumerate(intervals):
+        if q == p:
+            inside = (L <= q) & (R >= q)
+        else:
+            inside = (L <= q) & (R >= p)
+        alpha[:, j] = inside.astype(np.float64)
+
+    keep_cols = np.any(alpha > 0.0, axis=0)
+    intervals = [intervals[j] for j in range(m) if keep_cols[j]]
+    alpha = alpha[:, keep_cols]
+    m = len(intervals)
+    if m == 0:
+        return {"left": np.array([]), "right": np.array([]), "time": np.array([]), "surv": np.array([]), "prob": np.array([])}
+
+    # EM iterations
+    prob = np.full(m, 1.0 / m, dtype=np.float64)
+    total_w = float(np.sum(w))
+    for _ in range(max_iter):
+        denom = alpha @ prob
+        denom = np.where(denom > 0.0, denom, 1.0)
+        new_prob = prob * ((w / denom) @ alpha) / total_w
+        if float(np.max(np.abs(new_prob - prob))) < tol:
+            prob = new_prob
+            break
+        prob = new_prob
+
+    # Drop zero-mass intervals and compute survival curve at right endpoints
+    nz = prob > 1e-10
+    q_arr = np.array([intervals[j][0] for j in range(m) if nz[j]], dtype=np.float64)
+    p_arr = np.array([intervals[j][1] for j in range(m) if nz[j]], dtype=np.float64)
+    pr = prob[nz]
+    pr = pr / np.sum(pr)
+    surv = np.maximum(0.0, 1.0 - np.cumsum(pr))
+    # Midpoint/right-endpoint time for plotting (finite points only)
+    fin_mask = np.isfinite(p_arr)
+    times = np.where(q_arr[fin_mask] == p_arr[fin_mask], p_arr[fin_mask], 0.5 * (q_arr[fin_mask] + p_arr[fin_mask]))
+    return {
+        "left": q_arr[fin_mask],
+        "right": p_arr[fin_mask],
+        "time": times,
+        "surv": surv[fin_mask],
+        "prob": pr[fin_mask],
+    }
