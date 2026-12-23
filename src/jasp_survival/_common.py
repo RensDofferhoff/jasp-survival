@@ -521,6 +521,92 @@ def _genf_log_eval(
     return logpdf, logcdf, logsf
 
 
+def _flexsurv_logpdf_at_zero(
+    dist: str,
+    params: Mapping[str, float | np.ndarray],
+    target_shape: tuple[int, ...],
+) -> np.ndarray:
+    """Exact log f(0) matching R `flexsurv` / `stats` boundary semantics at t == 0."""
+    if dist == "exp":
+        rate = np.maximum(np.asarray(params["rate"], dtype=np.float64), 1e-300)
+        return np.broadcast_to(np.log(rate), target_shape)
+    if dist == "gompertz":
+        rate = np.maximum(np.asarray(params["rate"], dtype=np.float64), 1e-300)
+        return np.broadcast_to(np.log(rate), target_shape)
+    if dist in ("weibull", "llogis"):
+        shape = np.maximum(np.asarray(params["shape"], dtype=np.float64), 1e-300)
+        scale = np.maximum(np.asarray(params["scale"], dtype=np.float64), 1e-300)
+        val = np.where(shape < 1.0, np.inf, np.where(shape == 1.0, -np.log(scale), -np.inf))
+        return np.broadcast_to(val, target_shape)
+    if dist == "gamma":
+        shape = np.maximum(np.asarray(params["shape"], dtype=np.float64), 1e-300)
+        rate = np.maximum(np.asarray(params["rate"], dtype=np.float64), 1e-300)
+        val = np.where(shape < 1.0, np.inf, np.where(shape == 1.0, np.log(rate), -np.inf))
+        return np.broadcast_to(val, target_shape)
+    if dist == "lnorm":
+        return np.full(target_shape, -np.inf, dtype=np.float64)
+    if dist == "gengamma.orig":
+        b = np.maximum(np.asarray(params["shape"], dtype=np.float64), 1e-300)
+        a = np.maximum(np.asarray(params["scale"], dtype=np.float64), 1e-300)
+        k = np.maximum(np.asarray(params["k"], dtype=np.float64), 1e-300)
+        bk = b * k
+        val = np.where(
+            bk < 1.0,
+            np.inf,
+            np.where(bk == 1.0, np.log(b) - np.log(a) - special.gammaln(k), -np.inf),
+        )
+        return np.broadcast_to(val, target_shape)
+    if dist == "gengamma":
+        mu = np.broadcast_to(np.asarray(params["mu"], dtype=np.float64), target_shape)
+        sigma = np.maximum(np.broadcast_to(np.asarray(params["sigma"], dtype=np.float64), target_shape), 1e-300)
+        q = np.broadcast_to(np.asarray(params["Q"], dtype=np.float64), target_shape)
+        pos_q = q >= 1e-6
+        q_safe = np.where(pos_q, q, 1.0)
+        k = 1.0 / (q_safe ** 2)
+        qs = q_safe * sigma
+        eq_val = np.log(q_safe) + k * np.log(k) - special.gammaln(k) - np.log(sigma) - mu
+        val = np.where(
+            ~pos_q,
+            -np.inf,
+            np.where(qs > 1.0, np.inf, np.where(qs == 1.0, eq_val, -np.inf)),
+        )
+        return val
+    if dist == "genf.orig":
+        mu = np.broadcast_to(np.asarray(params["mu"], dtype=np.float64), target_shape)
+        sigma = np.maximum(np.broadcast_to(np.asarray(params["sigma"], dtype=np.float64), target_shape), 1e-300)
+        s1 = np.maximum(np.broadcast_to(np.asarray(params["s1"], dtype=np.float64), target_shape), 1e-300)
+        s2 = np.maximum(np.broadcast_to(np.asarray(params["s2"], dtype=np.float64), target_shape), 1e-300)
+        ratio = s1 / sigma
+        eq_val = s1 * np.log(s1 / s2) - special.betaln(s1, s2) - np.log(sigma) - mu
+        return np.where(ratio < 1.0, np.inf, np.where(ratio == 1.0, eq_val, -np.inf))
+    if dist == "genf":
+        mu = np.broadcast_to(np.asarray(params["mu"], dtype=np.float64), target_shape)
+        sigma = np.maximum(np.broadcast_to(np.asarray(params["sigma"], dtype=np.float64), target_shape), 1e-300)
+        q = np.broadcast_to(np.asarray(params["Q"], dtype=np.float64), target_shape)
+        p = np.broadcast_to(np.asarray(params["P"], dtype=np.float64), target_shape)
+        near_gg = p < 1e-7
+        out = np.full(target_shape, -np.inf, dtype=np.float64)
+        if np.any(near_gg):
+            out[near_gg] = _flexsurv_logpdf_at_zero(
+                "gengamma",
+                {"mu": mu[near_gg], "sigma": sigma[near_gg], "Q": q[near_gg]},
+                mu[near_gg].shape,
+            )
+        nz = ~near_gg
+        if np.any(nz):
+            qn, pn = q[nz], p[nz]
+            delta = np.sqrt(qn ** 2 + 2.0 * pn)
+            s1 = 2.0 / (qn ** 2 + 2.0 * pn + qn * delta)
+            s2 = 2.0 / (qn ** 2 + 2.0 * pn - qn * delta)
+            out[nz] = _flexsurv_logpdf_at_zero(
+                "genf.orig",
+                {"mu": mu[nz], "sigma": sigma[nz] / delta, "s1": s1, "s2": s2},
+                mu[nz].shape,
+            )
+        return out
+    return np.full(target_shape, -np.inf, dtype=np.float64)
+
+
 def flexsurv_eval(
     dist: str,
     t: np.ndarray | float,
@@ -537,9 +623,10 @@ def flexsurv_eval(
     pos = np.maximum(t_arr, 1e-300)
 
     if dist == "exp":
-        rate = np.asarray(params["rate"], dtype=np.float64)
-        logpdf = np.log(np.maximum(rate, 1e-300)) - rate * pos
-        logsf = -rate * pos
+        rate = np.maximum(np.asarray(params["rate"], dtype=np.float64), 1e-300)
+        t_nn = np.maximum(t_arr, 0.0)
+        logpdf = np.log(rate) - rate * t_nn
+        logsf = -rate * t_nn
         logcdf = _safe_log1mexp(logsf)
     elif dist == "weibull":
         shape = np.asarray(params["shape"], dtype=np.float64)
@@ -558,15 +645,16 @@ def flexsurv_eval(
         logcdf = stats.norm.logcdf(z)
         logsf = stats.norm.logsf(z)
     elif dist == "llogis":
-        shape = np.asarray(params["shape"], dtype=np.float64)
-        scale = np.asarray(params["scale"], dtype=np.float64)
-        lz = np.log(pos) - np.log(np.maximum(scale, 1e-300))
-        u = np.clip(shape * lz, -500.0, 500.0)
-        # log(1 + exp(u)) = logaddexp(0, u)
-        l1pe = np.logaddexp(0.0, u)
-        logpdf = np.log(np.maximum(shape, 1e-300)) - np.log(np.maximum(scale, 1e-300)) + (shape - 1.0) * lz - 2.0 * l1pe
-        logsf = -l1pe
-        logcdf = -np.logaddexp(0.0, -u)
+        shape = np.maximum(np.asarray(params["shape"], dtype=np.float64), 1e-300)
+        scale = np.maximum(np.asarray(params["scale"], dtype=np.float64), 1e-300)
+        lz = np.log(pos) - np.log(scale)
+        u = shape * lz
+        abs_u = np.abs(u)
+        with np.errstate(under="ignore"):
+            log1p_neg = np.log1p(np.exp(-abs_u))
+        logpdf = np.log(shape) - np.log(scale) - lz - abs_u - 2.0 * log1p_neg
+        logsf = -np.maximum(u, 0.0) - log1p_neg
+        logcdf = np.minimum(u, 0.0) - log1p_neg
     elif dist == "gamma":
         shape = np.asarray(params["shape"], dtype=np.float64)
         rate = np.asarray(params["rate"], dtype=np.float64)
@@ -577,12 +665,13 @@ def flexsurv_eval(
     elif dist == "gompertz":
         shape = np.broadcast_to(np.asarray(params["shape"], dtype=np.float64), pos.shape)
         rate = np.broadcast_to(np.asarray(params["rate"], dtype=np.float64), pos.shape)
+        t_nn = np.maximum(t_arr, 0.0)
         a = shape
         b = np.maximum(rate, 1e-300)
         # Cumulative hazard H(t) = (b / a) * (exp(a*t) - 1) for a != 0, b * t for a == 0
-        at = np.clip(a * pos, -500.0, 500.0)
+        at = np.clip(a * t_nn, -500.0, 500.0)
         near_zero = np.abs(a) < 1e-8
-        H = np.where(near_zero, b * pos, (b / np.where(near_zero, 1.0, a)) * np.expm1(at))
+        H = np.where(near_zero, b * t_nn, (b / np.where(near_zero, 1.0, a)) * np.expm1(at))
         H = np.maximum(H, 0.0)
         logpdf = np.log(b) + at - H
         logsf = -H
@@ -624,12 +713,18 @@ def flexsurv_eval(
     else:
         raise ValueError(f"Unknown flexsurv distribution: {dist}")
 
-    # Handle t <= 0 cleanly
-    le0 = t_arr <= 0.0
+    # Handle t < 0 and t == 0 cleanly (matching R flexsurv boundary semantics)
+    lt0 = t_arr < 0.0
+    eq0 = t_arr == 0.0
+    le0 = lt0 | eq0
     if np.any(le0):
-        logpdf = np.where(le0, -np.inf, logpdf)
         logcdf = np.where(le0, -np.inf, logcdf)
         logsf = np.where(le0, 0.0, logsf)
+        if np.any(lt0):
+            logpdf = np.where(lt0, -np.inf, logpdf)
+        if np.any(eq0):
+            logpdf_0 = _flexsurv_logpdf_at_zero(dist, params, logpdf.shape)
+            logpdf = np.where(eq0, logpdf_0, logpdf)
 
     if scalar:
         return logpdf[0:1], logcdf[0:1], logsf[0:1]

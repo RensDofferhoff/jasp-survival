@@ -15,10 +15,16 @@ import jasp
 import jasp.testing as jt
 
 from jasp_survival import MODULE
+from jasp_survival._common import flexsurv_eval
 from jasp_survival.parametric import (
     ParametricSurvivalOptions,
     _empirical_plotting_positions,
+    _eval_measure_vec,
     parametric_survival_analysis,
+)
+from jasp_survival.parametric_mixture import (
+    _fast_censored_ll,
+    parametric_mixture_survival_analysis,
 )
 
 # ---------------------------------------------------------------------------
@@ -916,3 +922,292 @@ def test_zero_host_disk_io_and_qml_option_contract() -> None:
     param_warnings = [w for w in warnings if "ParametricSurvivalAnalysis" in w]
     assert param_warnings == []
     assert ParametricSurvivalOptions.model_config.get("populate_by_name") is True
+
+
+# ---------------------------------------------------------------------------
+# 8. Regression Tests (Classic R462 3-Way Cross-Verification Fixes)
+# ---------------------------------------------------------------------------
+
+
+def test_loglogistic_overflow_free_extreme_params_and_mle(tmp_path: Path) -> None:
+    """P0 #1: Log-logistic logpdf/logsf/logcdf must never overflow or create a +inf ridge."""
+    t = np.array([1.0, 10.0, 50.0], dtype=np.float64)
+
+    # Extreme u >> +500 (huge shape, tiny scale)
+    shape_hi, scale_lo = 1e15, 1e-16
+    lp, lc, ls = flexsurv_eval("llogis", t, {"shape": shape_hi, "scale": scale_lo})
+    assert np.all(np.isfinite(lp))
+    assert np.all(lp < -1e15)  # strictly huge negative, NEVER spurious positive
+    assert np.all(ls < -1e15)
+    assert np.allclose(lc, 0.0, atol=1e-12)
+
+    # Same check for parametric_mixture._fast_censored_ll
+    ev = np.array([1.0, 1.0, 0.0], dtype=np.float64)
+    ll_fast = _fast_censored_ll(
+        "llogis", {"shape": shape_hi, "scale": scale_lo}, "right", t1=t, t2=None, event=ev
+    )
+    assert np.all(np.isfinite(ll_fast))
+    assert np.allclose(ll_fast, np.where(ev.astype(bool), lp, ls), rtol=1e-12, atol=1e-12)
+
+    # Extreme u << -500 (huge shape, huge scale)
+    lp2, lc2, ls2 = flexsurv_eval("llogis", t, {"shape": 1e15, "scale": 1e16})
+    assert np.all(np.isfinite(lp2))
+    assert np.all(lp2 < -1e15)
+    assert np.all(lc2 < -1e15)
+    assert np.allclose(ls2, 0.0, atol=1e-12)
+
+    # Moderate parameters: exact probability identity F(t) + S(t) = 1 & parity with _fast_censored_ll
+    lp3, lc3, ls3 = flexsurv_eval("llogis", t, {"shape": 1.724, "scale": 33.58})
+    assert np.allclose(np.exp(lc3) + np.exp(ls3), 1.0, atol=1e-14)
+    ll_fast3 = _fast_censored_ll(
+        "llogis", {"shape": 1.724, "scale": 33.58}, "right", t1=t, t2=None, event=ev
+    )
+    assert np.allclose(ll_fast3, np.where(ev.astype(bool), lp3, ls3), rtol=1e-14, atol=1e-14)
+
+    # End-to-end MLE convergence on ovarian data: finite negative logLik and valid CIs
+    ds = jt.make_dataset(_ovarian_df(), tmp_path / "ovarian_llogis.arrow")
+    res = jt.run(
+        parametric_survival_analysis,
+        {"data": ds},
+        {
+            "censoringType": "right",
+            "timeToEvent": "futime",
+            "eventStatus": "fustat",
+            "eventIndicator": "1",
+            "distribution": "logLogistic",
+            "modelSummary": True,
+            "coefficients": True,
+            "coefficientsConfidenceIntervals": True,
+        },
+        tmp_path=tmp_path,
+    )
+    jt.assert_valid_document(res.document)
+    ms_row = res.table("model_summary").rows[0]
+    assert math.isfinite(ms_row["logLik"]) and ms_row["logLik"] < 0.0
+    coefs = {r["coefficient"]: r for r in res.table("coefficients_summary").rows}
+    assert 0.1 < coefs["shape"]["est"] < 20.0
+    assert 10.0 < coefs["scale"]["est"] < 1e5
+    assert coefs["shape"]["se"] is not None and coefs["shape"]["se"] > 0.0
+    assert coefs["scale"]["se"] is not None and coefs["scale"]["se"] > 0.0
+
+
+def test_censoring_summary_excludes_missing_predictors(tmp_path: Path) -> None:
+    """P0 #2: Censoring Summary must count complete cases matching the fitted model sample."""
+    # 20 rows total:
+    # - rows 0..1: missing time / status (2 omitted)
+    # - rows 2..4: valid time/status (2 events, 1 censored), missing covariate age (3 omitted)
+    # - rows 5..6: valid time/status (1 event, 1 censored), missing factor arm (2 omitted)
+    # - rows 7..19: 13 complete cases -> 8 Events, 5 Censored
+    df = pl.DataFrame(
+        {
+            "time": [
+                None, 15.0,
+                10.0, 20.0, 30.0,
+                12.0, 24.0,
+                5.0, 8.0, 11.0, 14.0, 18.0, 22.0, 27.0, 33.0, 40.0, 48.0, 55.0, 62.0, 70.0,
+            ],
+            "status": [
+                "1", None,
+                "1", "1", "0",
+                "1", "0",
+                "1", "1", "0", "1", "1", "0", "1", "0", "1", "1", "0", "1", "0",
+            ],
+            "age": [
+                50.0, 52.0,
+                None, float("nan"), None,
+                45.0, 60.0,
+                40.0, 44.0, 48.0, 51.0, 55.0, 58.0, 61.0, 63.0, 66.0, 69.0, 71.0, 74.0, 77.0,
+            ],
+            "arm": [
+                "A", "B",
+                "A", "B", "A",
+                None, None,
+                "A", "B", "A", "B", "A", "B", "A", "B", "A", "B", "A", "B", "A",
+            ],
+            "site": [
+                "S1", "S2",
+                "S1", "S2", "S1",
+                "S2", "S1",
+                "S1", "S1", "S1", "S1", "S1", "S1", "S2", "S2", "S2", "S2", "S2", "S2", "S2",
+            ],
+        }
+    )
+    ds = jt.make_dataset(df, tmp_path / "missing_preds.arrow")
+
+    # 1) ParametricSurvivalAnalysis (no subgroup)
+    res = jt.run(
+        parametric_survival_analysis,
+        {"data": ds},
+        {
+            "censoringType": "right",
+            "timeToEvent": "time",
+            "eventStatus": "status",
+            "eventIndicator": "1",
+            "covariates": ["age"],
+            "factors": ["arm"],
+            "modelTerms": [{"name": "model1", "title": "Model 1", "components": [["age"], ["arm"]]}],
+            "distribution": "logNormal",
+            "censoringSummary": True,
+            "modelSummary": True,
+        },
+        tmp_path=tmp_path,
+    )
+    jt.assert_valid_document(res.document)
+    cs = {r["type"]: r["count"] for r in res.table("censoring_summary").rows}
+    assert cs == {"Events": 8, "Censored": 5}
+    ms_notes = [fn.text for fn in (res.table("model_summary").footnotes or [])]
+    assert any("7 observations omitted" in note for note in ms_notes)
+
+    # 2) ParametricSurvivalAnalysis with subgroups (S1: 4 events, 2 cens; S2: 4 events, 3 cens)
+    res_sg = jt.run(
+        parametric_survival_analysis,
+        {"data": ds},
+        {
+            "censoringType": "right",
+            "timeToEvent": "time",
+            "eventStatus": "status",
+            "eventIndicator": "1",
+            "covariates": ["age"],
+            "subgroup": ["site"],
+            "modelTerms": [{"name": "model1", "title": "Model 1", "components": [["age"]]}],
+            "distribution": "weibull",
+            "censoringSummary": True,
+            "modelSummary": True,
+        },
+        tmp_path=tmp_path,
+    )
+    jt.assert_valid_document(res_sg.document)
+    sg_rows = res_sg.table("censoring_summary").rows
+    # Note: arm is NOT in modelTerms here, so rows 5 (S2, event) and 6 (S1, cens) are kept!
+    # Complete cases for (time, status, age, site): rows 5..19 = 15 rows ->
+    # S1: row 6 (0) + rows 7..12 (1,1,0,1,1,0) => 4 events, 3 censored
+    # S2: row 5 (1) + rows 13..19 (1,0,1,1,0,1,0) => 5 events, 3 censored
+    by_pair: dict[tuple[str, str], int] = {}
+    cur_type = ""
+    for r in sg_rows:
+        if r["type"]:
+            cur_type = r["type"]
+        by_pair[(cur_type, r["subgroup"])] = r["count"]
+    assert by_pair[("Events", "S1")] == 4
+    assert by_pair[("Censored", "S1")] == 3
+    assert by_pair[("Events", "S2")] == 5
+    assert by_pair[("Censored", "S2")] == 3
+
+    # 3) ParametricMixtureSurvivalAnalysis also excludes missing predictor rows in Censoring Summary
+    res_mix = jt.run(
+        parametric_mixture_survival_analysis,
+        {"data": ds},
+        {
+            "censoringType": "right",
+            "timeToEvent": "time",
+            "eventStatus": "status",
+            "eventIndicator": "1",
+            "covariates": ["age"],
+            "factors": ["arm"],
+            "modelTerms": [{"name": "model1", "title": "Model 1", "components": [["age"], ["arm"]]}],
+            "distribution": "logNormal",
+            "mixtureComponents": "1",
+            "censoringSummary": True,
+            "modelSummary": True,
+        },
+        tmp_path=tmp_path,
+    )
+    jt.assert_valid_document(res_mix.document)
+    cs_mix = {r["type"]: r["count"] for r in res_mix.table("censoring_summary").rows}
+    assert cs_mix == {"Events": 8, "Censored": 5}
+
+
+def test_flexsurv_eval_and_hazard_at_zero_boundary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """P1 #3: flexsurv_eval and hazard predictions must match R flexsurv at t == 0 vs t < 0."""
+    monkeypatch.setenv("JASP_ALTAIR_VALIDATE", "1")
+    t_vec = np.array([-1.0, 0.0, 2.0], dtype=np.float64)
+
+    # Exponential: f(0) = h(0) = rate, f(-1) = 0
+    lp, lc, ls = flexsurv_eval("exp", t_vec, {"rate": 0.05})
+    assert lp[0] == -np.inf and lc[0] == -np.inf and ls[0] == 0.0
+    assert lp[1] == pytest.approx(math.log(0.05), rel=1e-12)
+    assert lc[1] == -np.inf and ls[1] == 0.0
+    assert lp[2] == pytest.approx(math.log(0.05) - 0.1, rel=1e-12)
+
+    # Gompertz: f(0) = h(0) = rate for positive, negative, and zero shape
+    for sh in (0.01, -0.01, 0.0):
+        lp_g, lc_g, ls_g = flexsurv_eval("gompertz", t_vec, {"shape": sh, "rate": 0.02})
+        assert lp_g[0] == -np.inf and ls_g[0] == 0.0
+        assert lp_g[1] == pytest.approx(math.log(0.02), rel=1e-12)
+        assert lc_g[1] == -np.inf and ls_g[1] == 0.0
+
+    # Weibull, Gamma, Log-logistic boundary behavior at t == 0 across shape < 1, == 1, > 1
+    assert flexsurv_eval("weibull", 0.0, {"shape": 0.5, "scale": 2.0})[0][0] == np.inf
+    assert flexsurv_eval("weibull", 0.0, {"shape": 1.0, "scale": 2.0})[0][0] == pytest.approx(-math.log(2.0))
+    assert flexsurv_eval("weibull", 0.0, {"shape": 2.0, "scale": 2.0})[0][0] == -np.inf
+
+    assert flexsurv_eval("gamma", 0.0, {"shape": 0.5, "rate": 2.0})[0][0] == np.inf
+    assert flexsurv_eval("gamma", 0.0, {"shape": 1.0, "rate": 2.0})[0][0] == pytest.approx(math.log(2.0))
+    assert flexsurv_eval("gamma", 0.0, {"shape": 2.0, "rate": 2.0})[0][0] == -np.inf
+
+    assert flexsurv_eval("llogis", 0.0, {"shape": 0.5, "scale": 2.0})[0][0] == np.inf
+    assert flexsurv_eval("llogis", 0.0, {"shape": 1.0, "scale": 2.0})[0][0] == pytest.approx(-math.log(2.0))
+    assert flexsurv_eval("llogis", 0.0, {"shape": 2.0, "scale": 2.0})[0][0] == -np.inf
+
+    assert flexsurv_eval("lnorm", 0.0, {"meanlog": 1.0, "sdlog": 0.5})[0][0] == -np.inf
+
+    # _eval_measure_vec preserves exact Inf at t == 0 for shape < 1 (no exp(700) clipping!)
+    h_wb_lt1 = _eval_measure_vec("weibull", "hazard", np.array([0.0, 1.0]), {"shape": np.array([0.5]), "scale": np.array([2.0])})
+    assert math.isinf(h_wb_lt1[0]) and h_wb_lt1[0] > 0.0
+    assert math.isfinite(h_wb_lt1[1])
+
+    # End-to-end Predicted Hazard at Time = 0.0 for Exponential and Gompertz
+    ds = jt.make_dataset(_ovarian_df(), tmp_path / "ovarian_haz0.arrow")
+    res = jt.run(
+        parametric_survival_analysis,
+        {"data": ds},
+        {
+            "censoringType": "right",
+            "timeToEvent": "futime",
+            "eventStatus": "fustat",
+            "eventIndicator": "1",
+            "distribution": "all",
+            "selectedParametricDistributionsExponential": True,
+            "selectedParametricDistributionsGompertz": True,
+            "selectedParametricDistributionsWeibull": True,
+            "selectedParametricDistributionsGamma": False,
+            "selectedParametricDistributionsLogNormal": False,
+            "selectedParametricDistributionsLogLogistic": False,
+            "selectedParametricDistributionsGeneralizedGamma": False,
+            "selectedParametricDistributionsGeneralizedGammaOriginal": False,
+            "selectedParametricDistributionsGeneralizedF": False,
+            "selectedParametricDistributionsGeneralizedFOriginal": False,
+            "coefficients": True,
+            "predictionsOutcomeHazard": True,
+            "predictionsOutputTable": True,
+            "predictionsOutputTableFormat": "long",
+            "predictionsOutputPlot": True,
+            "predictionsTimeIntervals": 5,
+            "setSeed": True,
+            "seed": 42,
+            "confidenceIntervalSimulationDraws": 300,
+        },
+        tmp_path=tmp_path,
+    )
+    jt.assert_valid_document(res.document)
+
+    # Extract fitted rates for Exponential & Gompertz
+    coefs = res.table("coefficients_summary").rows
+    dist_cur = ""
+    rates: dict[str, float] = {}
+    for r in coefs:
+        if r.get("distribution"):
+            dist_cur = r["distribution"]
+        if r["coefficient"] == "rate":
+            rates[dist_cur] = float(r["est"])
+
+    exp_haz0 = {r["at"]: r for r in res.table("pred_tbl_hazard_0_fullDataset_exp_model1").rows}[0.0]
+    assert exp_haz0["est"] == pytest.approx(rates["Exponential"], rel=1e-10)
+    assert exp_haz0["lcl"] > 0.0 and exp_haz0["ucl"] > exp_haz0["est"]
+
+    gomp_haz0 = {r["at"]: r for r in res.table("pred_tbl_hazard_1_fullDataset_gompertz_model1").rows}[0.0]
+    assert gomp_haz0["est"] == pytest.approx(rates["Gompertz"], rel=1e-10)
+    assert gomp_haz0["lcl"] > 0.0 and gomp_haz0["ucl"] > gomp_haz0["est"]
+
+    wb_haz0 = {r["at"]: r for r in res.table("pred_tbl_hazard_2_fullDataset_weibull_model1").rows}[0.0]
+    assert wb_haz0["est"] == pytest.approx(0.0, abs=1e-12)

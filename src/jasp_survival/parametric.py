@@ -2593,11 +2593,23 @@ def _eval_measure_vec(
         else:
             val = np.where(t_b <= 0.0, 0.0, np.exp(np.clip(lc, -700.0, 0.0)))
     elif measure_type == "hazard":
-        val = np.where(t_b <= start, 0.0, np.exp(np.clip(lp - ls, -700.0, 700.0)))
+        with np.errstate(invalid="ignore"):
+            log_h = lp - ls
+        h_val = np.where(
+            np.isposinf(log_h),
+            np.inf,
+            np.where(np.isneginf(log_h), 0.0, np.exp(np.clip(log_h, -700.0, 700.0))),
+        )
+        val = np.where(t_b < start, 0.0, h_val)
     elif measure_type == "cumhaz":
         val = np.where(t_b <= start, 0.0, np.maximum(0.0, -(ls - ls_s)))
     elif measure_type == "density":
-        val = np.where(t_b <= 0.0, 0.0, np.exp(np.clip(lp, -700.0, 700.0)))
+        d_val = np.where(
+            np.isposinf(lp),
+            np.inf,
+            np.where(np.isneginf(lp), 0.0, np.exp(np.clip(lp, -700.0, 700.0))),
+        )
+        val = np.where(t_b < 0.0, 0.0, d_val)
     elif measure_type == "log_density":
         # Density of log(T) is t * f(t)
         val = np.where(t_b <= 0.0, 0.0, np.exp(np.clip(lp + np.log(np.maximum(t_b, 1e-300)), -700.0, 700.0)))
@@ -2847,8 +2859,11 @@ def _predict_population_scenarios(
                 elif measure_type == "cumhaz":
                     res[:, ti] = -np.log(s_pop)
                 elif measure_type == "hazard":
-                    f_vals = _eval_measure_vec(dist, "density", np.full((n_d, n_prof), t_val), p_d, start=start)
-                    res[:, ti] = (f_vals @ w_prof) / s_pop
+                    if t_val < start:
+                        res[:, ti] = 0.0
+                    else:
+                        f_vals = _eval_measure_vec(dist, "density", np.full((n_d, n_prof), t_val), p_d, start=start)
+                        res[:, ti] = (f_vals @ w_prof) / s_pop
         return res
 
     est = np.zeros((n_scen, n_at), dtype=np.float64)
@@ -3109,12 +3124,58 @@ def _build_censoring_summary_table(
     opts: ParametricSurvivalOptions,
     subgroup_cols: list[str],
     subgroup_levels: list[tuple[str, ...]],
+    pred_cols: Sequence[str] = (),
+    factors_set: set[str] | frozenset[str] = frozenset(),
+    event_indicator: str | None = None,
 ) -> None:
     cols: list[jasp.TableColumn] = [jasp.TableColumn(key="type", label="", type="string")]
     has_sub = bool(subgroup_cols)
     if has_sub:
         cols.append(jasp.TableColumn(key="subgroup", label="Subgroup", type="string"))
     cols.append(jasp.TableColumn(key="count", label="Count", type="int"))
+
+    eff_ev_ind = opts.event_indicator if event_indicator is None else event_indicator
+
+    # Apply complete-case filtering across response, weights, subgroups, and model predictors
+    # (matching Classic R `.saCheckDataset(..., type = "parametric")` and `_fit_parametric_model_step`).
+    n_all = df_all.height
+    keep_all = np.ones(n_all, dtype=bool)
+    non_time_cols = list(dict.fromkeys(
+        ([opts.event_status] if opts.censoring_type != "interval" and opts.event_status else [])
+        + ([opts.weights] if opts.weights else [])
+        + list(subgroup_cols)
+        + list(pred_cols)
+    ))
+    for c in non_time_cols:
+        if c not in df_all.columns:
+            continue
+        ser = df_all[c]
+        keep_all &= ~ser.is_null().to_numpy()
+        if (
+            c not in factors_set
+            and c != opts.event_status
+            and c not in subgroup_cols
+            and ser.dtype not in (pl.Utf8, pl.Categorical, pl.Enum, pl.Boolean)
+        ):
+            keep_all &= np.isfinite(col_to_float_array(ser))
+
+    if opts.censoring_type == "interval":
+        t1_a = col_to_float_array(df_all[opts.interval_start])
+        t2_a = col_to_float_array(df_all[opts.interval_end])
+        t1_a = np.where(np.isinf(t1_a), np.nan, t1_a)
+        t2_a = np.where(np.isinf(t2_a), np.nan, t2_a)
+        keep_all &= np.isfinite(t1_a) | np.isfinite(t2_a)
+    else:
+        ev_a = recode_event_indicator(df_all[opts.event_status], eff_ev_ind)
+        if opts.censoring_type == "counting":
+            t1_a = col_to_float_array(df_all[opts.interval_start])
+            t2_a = col_to_float_array(df_all[opts.interval_end])
+            keep_all &= np.isfinite(t1_a) & np.isfinite(t2_a) & np.isfinite(ev_a)
+        else:
+            t1_a = col_to_float_array(df_all[opts.time_to_event])
+            keep_all &= np.isfinite(t1_a) & np.isfinite(ev_a)
+
+    df_clean = df_all[np.flatnonzero(keep_all).tolist()]
 
     def _rows_for(sub_df: pl.DataFrame) -> list[dict[str, Any]]:
         w = col_to_float_array(sub_df[opts.weights]) if opts.weights else None
@@ -3123,21 +3184,9 @@ def _build_censoring_summary_table(
             t2 = col_to_float_array(sub_df[opts.interval_end])
             t1 = np.where(np.isinf(t1), np.nan, t1)
             t2 = np.where(np.isinf(t2), np.nan, t2)
-            keep = np.isfinite(t1) | np.isfinite(t2)
-            if w is not None:
-                keep &= np.isfinite(w)
-            return censoring_summary_rows("interval", t_start=t1[keep], t_end=t2[keep], weights=None if w is None else w[keep])
-        ev = recode_event_indicator(sub_df[opts.event_status], opts.event_indicator)
-        if opts.censoring_type == "counting":
-            t1 = col_to_float_array(sub_df[opts.interval_start])
-            t2 = col_to_float_array(sub_df[opts.interval_end])
-            keep = np.isfinite(t1) & np.isfinite(t2) & np.isfinite(ev)
-        else:
-            t1 = col_to_float_array(sub_df[opts.time_to_event])
-            keep = np.isfinite(t1) & np.isfinite(ev)
-        if w is not None:
-            keep &= np.isfinite(w)
-        return censoring_summary_rows(opts.censoring_type, event=ev[keep], weights=None if w is None else w[keep])
+            return censoring_summary_rows("interval", t_start=t1, t_end=t2, weights=w)
+        ev = recode_event_indicator(sub_df[opts.event_status], eff_ev_ind)
+        return censoring_summary_rows(opts.censoring_type, event=ev, weights=w)
 
     rows: list[dict[str, Any]] = []
     if has_sub:
@@ -3147,7 +3196,9 @@ def _build_censoring_summary_table(
             mask = pl.lit(True)
             for sc, sv in zip(subgroup_cols, sg):
                 mask = mask & (pl.col(sc).cast(pl.Utf8) == sv)
-            sub_df = df_all.filter(mask)
+            sub_df = df_clean.filter(mask)
+            if sub_df.height == 0:
+                continue
             sg_label = " / ".join(sg)
             for r in _rows_for(sub_df):
                 tp = r["type"]
@@ -3159,7 +3210,7 @@ def _build_censoring_summary_table(
             for idx_r, r in enumerate(grouped[tp]):
                 rows.append({"type": tp if idx_r == 0 else None, "subgroup": r["subgroup"], "count": r["count"]})
     else:
-        rows = _rows_for(df_all)
+        rows = _rows_for(df_clean)
 
     report.table("censoring_summary", "Censoring Summary", columns=cols, rows=rows)
 
@@ -3883,15 +3934,24 @@ def parametric_survival_analysis(
     else:
         subgroup_targets.append(("fullDataset", "Full dataset", None))
 
-    # Censoring Summary Table
-    if opts.censoring_summary:
-        _build_censoring_summary_table(report, df_base, opts, subgroup_cols, subgroup_levels_only)
-
     # Default event indicator if empty
     eff_event_ind = opts.event_indicator
     if c_type != "interval" and not eff_event_ind and opts.event_status in df_base.columns:
         lvls = jasp.factor_levels(df_base[opts.event_status])
         eff_event_ind = lvls[1] if len(lvls) >= 2 else (lvls[0] if lvls else "1")
+
+    # Censoring Summary Table
+    if opts.censoring_summary:
+        _build_censoring_summary_table(
+            report,
+            df_base,
+            opts,
+            subgroup_cols,
+            subgroup_levels_only,
+            pred_cols=all_pred_vars,
+            factors_set=factors_set,
+            event_indicator=eff_event_ind,
+        )
 
     # ------------------------------------------------------------------
     # Fit all (subgroup x distribution x model) via per-model @jasp.step

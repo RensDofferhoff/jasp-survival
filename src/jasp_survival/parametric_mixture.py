@@ -896,32 +896,48 @@ def _fast_censored_ll(
                     sc_e = sc[ev] if np.ndim(sc) > 0 else sc
                     out[ev] = np.log(sh_e) - np.log(sc_e) + (sh_e - 1.0) * lz[ev] - zsh[ev]
                 if np.any(le0):
-                    out = np.where(le0, np.where(ev, -np.inf, 0.0), out)
+                    lt0 = t1 < 0.0
+                    eq0 = t1 == 0.0
+                    if np.any(lt0):
+                        out = np.where(lt0, np.where(ev, -np.inf, 0.0), out)
+                    if np.any(eq0):
+                        lp0 = np.where(sh < 1.0, np.inf, np.where(sh == 1.0, -np.log(sc), -np.inf))
+                        out = np.where(eq0, np.where(ev, lp0, 0.0), out)
                 return out
         if dist == "llogis":
             sh = np.maximum(params["shape"], 1e-300)
             sc = np.maximum(params["scale"], 1e-300)
             lz = np.log(pos) - np.log(sc)
-            u = np.clip(sh * lz, -500.0, 500.0)
-            l1pe = np.logaddexp(0.0, u)
+            u = sh * lz
+            abs_u = np.abs(u)
+            with np.errstate(under="ignore"):
+                log1p_neg = np.log1p(np.exp(-abs_u))
             if censoring_type == "right":
-                out = -l1pe
+                out = -np.maximum(u, 0.0) - log1p_neg
                 if np.any(ev):
                     sh_e = sh[ev] if np.ndim(sh) > 0 else sh
                     sc_e = sc[ev] if np.ndim(sc) > 0 else sc
-                    out[ev] = np.log(sh_e) - np.log(sc_e) + (sh_e - 1.0) * lz[ev] - 2.0 * l1pe[ev]
+                    out[ev] = np.log(sh_e) - np.log(sc_e) - lz[ev] - abs_u[ev] - 2.0 * log1p_neg[ev]
                 if np.any(le0):
-                    out = np.where(le0, np.where(ev, -np.inf, 0.0), out)
+                    lt0 = t1 < 0.0
+                    eq0 = t1 == 0.0
+                    if np.any(lt0):
+                        out = np.where(lt0, np.where(ev, -np.inf, 0.0), out)
+                    if np.any(eq0):
+                        lp0 = np.where(sh < 1.0, np.inf, np.where(sh == 1.0, -np.log(sc), -np.inf))
+                        out = np.where(eq0, np.where(ev, lp0, 0.0), out)
                 return out
         if dist == "exp":
             rate = np.maximum(params["rate"], 1e-300)
+            t_nn = np.maximum(t1, 0.0)
             if censoring_type == "right":
-                out = -rate * pos
+                out = -rate * t_nn
                 if np.any(ev):
                     r_e = rate[ev] if np.ndim(rate) > 0 else rate
                     out[ev] = np.log(r_e) + out[ev]
-                if np.any(le0):
-                    out = np.where(le0, np.where(ev, -np.inf, 0.0), out)
+                lt0 = t1 < 0.0
+                if np.any(lt0):
+                    out = np.where(lt0, np.where(ev, -np.inf, 0.0), out)
                 return out
 
     return censored_loglik_per_obs(dist, params, censoring_type, t1=t1, t2=t2, event=event)
@@ -1086,8 +1102,18 @@ def _mixture_eval_curves(
         fallback = ~np.isfinite(log_haz)
         if np.any(fallback):
             log_haz[fallback] = logpdf[fallback] - logsf[fallback]
-        hazard = np.where(t_arr > 0.0, np.exp(np.clip(log_haz, -700.0, 700.0)), 0.0)
-        pdf = np.where(t_arr > 0.0, np.exp(np.clip(logpdf, -700.0, 700.0)), 0.0)
+        haz_raw = np.where(
+            np.isposinf(log_haz),
+            np.inf,
+            np.where(np.isneginf(log_haz), 0.0, np.exp(np.clip(log_haz, -700.0, 700.0))),
+        )
+        pdf_raw = np.where(
+            np.isposinf(logpdf),
+            np.inf,
+            np.where(np.isneginf(logpdf), 0.0, np.exp(np.clip(logpdf, -700.0, 700.0))),
+        )
+        hazard = np.where(t_arr >= 0.0, haz_raw, 0.0)
+        pdf = np.where(t_arr >= 0.0, pdf_raw, 0.0)
         sf = np.where(t_arr <= 0.0, 1.0, np.exp(np.clip(logsf, -700.0, 0.0)))
         cdf = np.where(t_arr <= 0.0, 0.0, np.exp(np.clip(logcdf, -700.0, 0.0)))
         cumhaz = np.where(t_arr <= 0.0, 0.0, -logsf)
@@ -2798,10 +2824,15 @@ def _extract_subgroup_arrays(
     n_orig = df_full.height
     keep = np.ones(n_orig, dtype=bool)
 
-    if subgroup_key is not None and subgroup_cols:
-        for sc, sval in zip(subgroup_cols, subgroup_key):
-            raw_s = col_to_str_list(df_full[sc])
-            keep &= np.array([v == sval for v in raw_s], dtype=bool)
+    if subgroup_cols:
+        if subgroup_key is not None:
+            for sc, sval in zip(subgroup_cols, subgroup_key):
+                raw_s = col_to_str_list(df_full[sc])
+                keep &= np.array([v == sval for v in raw_s], dtype=bool)
+        else:
+            for sc in subgroup_cols:
+                raw_s = col_to_str_list(df_full[sc])
+                keep &= np.array([v is not None for v in raw_s], dtype=bool)
 
     if censoring_type == "interval":
         t1_all = col_to_float_array(df_full[start_col])
@@ -4811,7 +4842,7 @@ def parametric_mixture_survival_analysis(
                     weights_col=opts.weights,
                     subgroup_cols=subgroup_cols,
                     subgroup_key=sg_key,
-                    predictor_cols=(),
+                    predictor_cols=tuple(dict.fromkeys(all_pred_cols)),
                 )
                 rows_sg = censoring_summary_rows(
                     ctype, event=ev_s, t_start=t1_s, t_end=t2_s, weights=w_s
