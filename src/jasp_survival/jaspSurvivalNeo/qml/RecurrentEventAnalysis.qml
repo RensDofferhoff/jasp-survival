@@ -19,6 +19,7 @@ Form
 			name: "time"
 			title: qsTr("Time")
 			allowedColumns: ["scale"]
+			allowedDataTypes: ["duration", "number"]
 			singleVariable: true
 			info: qsTr("Select cumulative interval endpoints or interval durations. Rows must follow the observation order within each subgroup.")
 		}

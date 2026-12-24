@@ -43,11 +43,13 @@ from ._common import (
     flexsurv_mean,
     flexsurv_ppf,
     flexsurv_rmst,
+    format_time_label,
     is_whole_number,
     kaplan_meier_fit,
     param_to_unconstrained,
     recode_event_indicator,
     resolve_primary_dataset,
+    resolve_time_unit_for_columns,
     safe_float,
     slug,
     unconstrained_to_param,
@@ -2819,6 +2821,7 @@ def _extract_subgroup_arrays(
     subgroup_cols: tuple[str, ...],
     subgroup_key: tuple[str, ...] | None,
     predictor_cols: tuple[str, ...],
+    time_unit: str | None = None,
 ) -> tuple[pl.DataFrame, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray]:
     """Filter valid rows for `(full dataset or subgroup)` and return arrays + kept 0-based indices."""
     n_orig = df_full.height
@@ -2835,8 +2838,8 @@ def _extract_subgroup_arrays(
                 keep &= np.array([v is not None for v in raw_s], dtype=bool)
 
     if censoring_type == "interval":
-        t1_all = col_to_float_array(df_full[start_col])
-        t2_all = col_to_float_array(df_full[end_col])
+        t1_all = col_to_float_array(df_full[start_col], duration_unit=time_unit)
+        t2_all = col_to_float_array(df_full[end_col], duration_unit=time_unit)
         if np.any(np.isposinf(t1_all)) or np.any(np.isneginf(t2_all)):
             raise ValueError(
                 "An open interval may use negative infinity for its start or positive infinity for its end, but not the reverse."
@@ -2846,12 +2849,12 @@ def _extract_subgroup_arrays(
         keep &= np.isfinite(t1_clean) | np.isfinite(t2_clean)
         ev_all: np.ndarray | None = None
     elif censoring_type == "counting":
-        t1_clean = col_to_float_array(df_full[start_col])
-        t2_clean = col_to_float_array(df_full[end_col])
+        t1_clean = col_to_float_array(df_full[start_col], duration_unit=time_unit)
+        t2_clean = col_to_float_array(df_full[end_col], duration_unit=time_unit)
         ev_all = recode_event_indicator(df_full[event_col], event_indicator)
         keep &= np.isfinite(t1_clean) & np.isfinite(t2_clean) & np.isfinite(ev_all)
     else:
-        t1_clean = col_to_float_array(df_full[time_col])
+        t1_clean = col_to_float_array(df_full[time_col], duration_unit=time_unit)
         t2_clean = None
         ev_all = recode_event_indicator(df_full[event_col], event_indicator)
         keep &= np.isfinite(t1_clean) & np.isfinite(ev_all)
@@ -2946,6 +2949,11 @@ def _fit_mixture_step(
     """Content-addressed cached step for fitting one `(subgroup, dist, model, K)` mixture cell."""
     df_full = view.to_polars(include_row_id=True)
     predictor_cols = tuple(dict.fromkeys(c for term in model_terms for c in term))
+    time_unit = resolve_time_unit_for_columns(
+        view,
+        df_full,
+        *([start_col, end_col] if censoring_type in ("interval", "counting") else [time_col]),
+    )
     df_sub, kept_idx, t1, t2, ev, w = _extract_subgroup_arrays(
         df_full,
         censoring_type=censoring_type,
@@ -2958,6 +2966,7 @@ def _fit_mixture_step(
         subgroup_cols=subgroup_cols,
         subgroup_key=subgroup_key,
         predictor_cols=predictor_cols,
+        time_unit=time_unit,
     )
 
     # Check positive event times when K > 1 or minimum spread constraint
@@ -3012,6 +3021,7 @@ def _fit_mixture_step(
     fit["weights"] = w
     fit["X"] = X
     fit["row_ids"] = df_sub["__row_id"].to_list()
+    fit["time_unit"] = time_unit
     return fit
 
 
@@ -3460,9 +3470,10 @@ def _build_prediction_scenarios(
         df_all = data.select(sel_cols).to_polars(include_row_id=True)
         # Missing outcome mask
         miss_outcome = np.zeros(df_all.height, dtype=bool)
+        tu_pred = fit.get("time_unit")
         if opts.censoringType == "interval":
-            s1 = col_to_float_array(df_all[opts.intervalStart])
-            s2 = col_to_float_array(df_all[opts.intervalEnd])
+            s1 = col_to_float_array(df_all[opts.intervalStart], duration_unit=tu_pred)
+            s2 = col_to_float_array(df_all[opts.intervalEnd], duration_unit=tu_pred)
             miss_outcome = (~np.isfinite(s1)) & (~np.isfinite(s2))
         else:
             for oc in outcome_cols:
@@ -3470,7 +3481,7 @@ def _build_prediction_scenarios(
                     raw_o = col_to_str_list(df_all[oc])
                     miss_outcome |= np.array([v is None for v in raw_o], dtype=bool)
                 else:
-                    miss_outcome |= ~np.isfinite(col_to_float_array(df_all[oc]))
+                    miss_outcome |= ~np.isfinite(col_to_float_array(df_all[oc], duration_unit=tu_pred))
         target_idx = np.nonzero(miss_outcome)[0]
         if len(target_idx) == 0:
             target_idx = np.arange(df_all.height)
@@ -3744,7 +3755,8 @@ def _build_mixture_component_chart(
     }
     y_title_base = measure_titles.get(plot_type, "Density")
     y_title = f"{y_title_base} (log scale)" if log_y else y_title_base
-    x_title = "Time (log scale)" if log_x else "Time"
+    tu_mc = records[0]["fit"].get("time_unit") if (records and records[0].get("fit")) else None
+    x_title = format_time_label("Time (log scale)" if log_x else "Time", tu_mc)
 
     multi_dist = len({r["dist"] for r in records}) > 1
     rows_line: list[dict[str, Any]] = []
@@ -4020,7 +4032,8 @@ def _build_probability_plot(
     cspec = _prob_canvas_spec(opts.probabilityPlotCanvas)
     tr = cspec["transform"]
     log_x = cspec["log_x"]
-    x_title = "Time (log scale)" if log_x else "Time"
+    tu_pp = records[0]["fit"].get("time_unit") if (records and records[0].get("fit")) else None
+    x_title = format_time_label("Time (log scale)" if log_x else "Time", tu_pp)
     y_title = f"Failure Probability ({cspec['label']} scale)"
     x_scale = alt.Scale(type="log") if log_x else alt.Scale(type="linear")
 
@@ -4300,7 +4313,8 @@ def _build_density_plot(
 ) -> alt.Chart | alt.LayerChart | None:
     """Theme-free Vega-Lite v6 Density / Histogram Plot with pre-binned KM histogram."""
     log_x = opts.densityPlotXAxisTransformation == "log"
-    x_title = "Time (log scale)" if log_x else "Time"
+    tu_dp = records[0]["fit"].get("time_unit") if (records and records[0].get("fit")) else None
+    x_title = format_time_label("Time (log scale)" if log_x else "Time", tu_dp)
     y_title = "Density"
     x_scale = alt.Scale(type="log") if log_x else alt.Scale(type="linear")
     multi_dist = len(records) > 1
@@ -5700,9 +5714,10 @@ def parametric_mixture_survival_analysis(
             pct_grid = _prediction_percentile_grid(opts)
 
             # Time-based prediction tables
+            tu_pred_t = fit.get("time_unit")
             if opts.predictionsOutputTable and time_measures:
                 for m_key, m_title, _ in time_measures:
-                    pcols = [_col("time", "Time", type="number")]
+                    pcols = [_col("time", format_time_label("Time", tu_pred_t), type="number")]
                     if len(scenarios) > 1:
                         pcols.insert(0, _col("scenario", "Scenario", type="string", combineAbove=True))
                     pcols.append(_col("est", "Estimate", type="number"))
@@ -5863,9 +5878,10 @@ def parametric_mixture_survival_analysis(
                             and km_ov is None
                         ):
                             km_ov = kaplan_meier_fit(fit["t1"], fit["event"], weights=fit["weights"])
+                    tu_pc = grecs[0]["fit"].get("time_unit") if (grecs and grecs[0].get("fit")) else None
                     ch = _build_prediction_curve_plot(
                         series_list,
-                        x_title="Time",
+                        x_title=format_time_label("Time", tu_pc),
                         y_title=m_title,
                         opts=opts,
                         bounded_01=bounded_01,
@@ -6010,7 +6026,7 @@ def parametric_mixture_survival_analysis(
 
             if opts.residualPlotResidualVsTime and ctype == "right":
                 ch_t = _build_residual_scatter(
-                    fit["t1"], res_vals, fit["row_ids"], "Time", res_label, zero_line=(res_type == "response")
+                    fit["t1"], res_vals, fit["row_ids"], format_time_label("Time", fit.get("time_unit")), res_label, zero_line=(res_type == "response")
                 )
                 if ch_t is not None:
                     report.plot(slug(f"residuals_vs_time{suffix}"), f"Residuals vs. Time{title_sfx}", ch_t)
@@ -6023,7 +6039,7 @@ def parametric_mixture_survival_analysis(
                     pred_means,
                     res_vals,
                     fit["row_ids"],
-                    "Predicted Mean Survival Time",
+                    format_time_label("Predicted Mean Survival Time", fit.get("time_unit")),
                     res_label,
                     zero_line=(res_type == "response"),
                 )

@@ -22,10 +22,13 @@ from ._common import (
     coerce_single_str,
     coerce_str_list,
     col_to_float_array,
+    col_to_str_list,
     decode_col,
+    format_time_label,
     is_whole_number,
     kaplan_meier_fit,
     recode_event_indicator,
+    resolve_time_unit,
     safe_float,
     slug,
     unwrap_qml,
@@ -252,7 +255,7 @@ def _build_strata_groups(
     for col in strata_cols:
         series = df[col]
         levels = jasp.factor_levels(series)
-        raw = series.cast(pl.Utf8).to_list()
+        raw = col_to_str_list(series)
         vals = ["" if v is None else str(v) for v in raw]
         # Drop unused levels while preserving factor_levels order
         present = set(vals)
@@ -419,7 +422,9 @@ def _fit_km_step(
     df = df_raw.drop_nulls(subset=req_cols)
 
     # Also filter non-finite floats in numeric columns
-    time_arr = col_to_float_array(df[time_col])
+    time_meta = view.column_meta(time_col) if time_col in view.columns else None
+    time_unit = resolve_time_unit(time_meta, df_raw[time_col])
+    time_arr = col_to_float_array(df[time_col], meta=time_meta, duration_unit=time_unit)
     ev_arr = recode_event_indicator(df[event_col], resolve_event_indicator(df_raw[event_col], event_indicator))
     w_arr = col_to_float_array(df[weights_col]) if weights_col else np.ones(len(time_arr), dtype=np.float64)
 
@@ -513,6 +518,7 @@ def _fit_km_step(
         "strata_labels": strata_labels,
         "n_groups": n_groups,
         "n_missing": n_missing,
+        "time_unit": time_unit,
         "time": time_arr,
         "event": ev_arr,
         "weights": w_arr,
@@ -677,6 +683,7 @@ def build_survival_plot(
     color_palette: str = "colorblind",
     strata_title: str = "Strata",
     show_censor_marks: bool = True,
+    time_unit: str | None = None,
     width: int = 460,
     height: int = 320,
 ) -> alt.Chart | alt.LayerChart | alt.VConcatChart:
@@ -684,7 +691,9 @@ def build_survival_plot(
     has_strata = len(curves) > 1 or (len(curves) == 1 and curves[0].get("label") is not None)
     strata_order = [str(c["label"]) for c in curves if c.get("label") is not None]
     is_cloglog = plot_type == "complementaryLogLog"
-    x_title = "Time (log scale)" if is_cloglog else "Time"
+    x_title = format_time_label("Time (log scale)" if is_cloglog else "Time", time_unit)
+    time_tt_title = format_time_label("Time", time_unit)
+    cens_tt_title = format_time_label("Censored Time", time_unit)
 
     step_rows: list[dict[str, Any]] = []
     ci_rows: list[dict[str, Any]] = []
@@ -826,8 +835,8 @@ def build_survival_plot(
         "x": alt.X("time:Q", title=x_title, scale=x_scale, axis=x_axis),
         "y": alt.Y("y:Q", title=y_title, scale=y_scale),
         "tooltip": [
-            alt.Tooltip("strata:N", title=strata_title) if has_strata else alt.Tooltip("time:Q", title="Time", format=".3f"),
-            alt.Tooltip("time:Q", title="Time", format=".3f"),
+            alt.Tooltip("strata:N", title=strata_title) if has_strata else alt.Tooltip("time:Q", title=time_tt_title, format=".3f"),
+            alt.Tooltip("time:Q", title=time_tt_title, format=".3f"),
             alt.Tooltip("y:Q", title=y_title, format=".4f"),
         ],
     }
@@ -845,7 +854,7 @@ def build_survival_plot(
             "x": alt.X("time:Q", title=x_title, scale=x_scale, axis=x_axis),
             "y": alt.Y("y:Q", title=y_title, scale=y_scale),
             "tooltip": [
-                alt.Tooltip("time:Q", title="Censored Time", format=".3f"),
+                alt.Tooltip("time:Q", title=cens_tt_title, format=".3f"),
                 alt.Tooltip("y:Q", title=y_title, format=".4f"),
             ],
         }
@@ -1071,13 +1080,15 @@ def non_parametric_survival_analysis(data: jasp.Dataset, opts: NonParametricSurv
             rows=km_res["censoring_rows"],
         )
 
+    time_unit = km_res.get("time_unit")
+
     # 2. Kaplan-Meier Summary Table
     summary_cols = ([jasp.TableColumn(key="strata", label="Strata", type="string")] if has_strata else []) + [
         jasp.TableColumn(key="n", label="N", type="int"),
         jasp.TableColumn(key="events", label="Events", type="int"),
-        jasp.TableColumn(key="restrictedMean", label="Restricted Mean", type="number"),
+        jasp.TableColumn(key="restrictedMean", label=format_time_label("Restricted Mean", time_unit), type="number"),
         jasp.TableColumn(key="restrictedMeanSe", label="Standard Error", type="number"),
-        jasp.TableColumn(key="median", label="Median Survival", type="number"),
+        jasp.TableColumn(key="median", label=format_time_label("Median Survival", time_unit), type="number"),
         jasp.TableColumn(key="lowerCI", label="Lower", type="number", overtitle="95% CI"),
         jasp.TableColumn(key="upperCI", label="Upper", type="number", overtitle="95% CI"),
     ]
@@ -1164,6 +1175,7 @@ def non_parametric_survival_analysis(data: jasp.Dataset, opts: NonParametricSurv
             color_palette=opts.color_palette,
             strata_title=strata_title,
             show_censor_marks=True,
+            time_unit=time_unit,
         )
         report.plot(
             "survival_plot",
@@ -1176,7 +1188,7 @@ def non_parametric_survival_analysis(data: jasp.Dataset, opts: NonParametricSurv
     # 5. Life Table(s)
     if opts.life_table:
         life_cols = [
-            jasp.TableColumn(key="time", label="Time", type="number"),
+            jasp.TableColumn(key="time", label=format_time_label("Time", time_unit), type="number"),
             jasp.TableColumn(key="atRisk", label="At Risk", type="int"),
             jasp.TableColumn(key="events", label="Events", type="int"),
             jasp.TableColumn(key="survival", label="Survival", type="number"),

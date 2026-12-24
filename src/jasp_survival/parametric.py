@@ -58,11 +58,13 @@ from ._common import (
     flexsurv_mean,
     flexsurv_ppf,
     flexsurv_rmst,
+    format_time_label,
     is_whole_number,
     kaplan_meier_fit,
     param_to_unconstrained,
     recode_event_indicator,
     resolve_primary_dataset,
+    resolve_time_unit_for_columns,
     safe_float,
     slug,
     turnbull_fit,
@@ -2222,20 +2224,23 @@ def _fit_parametric_model_step(
             arr = col_to_float_array(ser)
             valid &= np.isfinite(arr)
 
+    time_cols_step = [start_col, end_col] if censoring_type in ("interval", "counting") else [time_col]
+    time_unit = resolve_time_unit_for_columns(view, df_sub, *time_cols_step)
+
     if censoring_type == "interval":
-        t1_all = col_to_float_array(df_sub[start_col])
-        t2_all = col_to_float_array(df_sub[end_col])
+        t1_all = col_to_float_array(df_sub[start_col], duration_unit=time_unit)
+        t2_all = col_to_float_array(df_sub[end_col], duration_unit=time_unit)
         if np.any(t1_all == np.inf) or np.any(t2_all == -np.inf):
             raise ValueError("An open interval may use -Inf for start or +Inf for end, not the reverse.")
         t1_all = np.where(np.isinf(t1_all), np.nan, t1_all)
         t2_all = np.where(np.isinf(t2_all), np.nan, t2_all)
         valid &= np.isfinite(t1_all) | np.isfinite(t2_all)
     elif censoring_type == "counting":
-        t1_all = col_to_float_array(df_sub[start_col])
-        t2_all = col_to_float_array(df_sub[end_col])
+        t1_all = col_to_float_array(df_sub[start_col], duration_unit=time_unit)
+        t2_all = col_to_float_array(df_sub[end_col], duration_unit=time_unit)
         valid &= np.isfinite(t1_all) & np.isfinite(t2_all)
     else:
-        t1_all = col_to_float_array(df_sub[time_col])
+        t1_all = col_to_float_array(df_sub[time_col], duration_unit=time_unit)
         t2_all = None
         valid &= np.isfinite(t1_all)
 
@@ -2328,6 +2333,7 @@ def _fit_parametric_model_step(
     fit["kept_row_ids"] = kept_row_ids
     fit["n_omitted"] = n_omitted
     fit["n_rows_fit"] = int(df_fit.height)
+    fit["time_unit"] = time_unit
     return fit
 
 
@@ -3127,6 +3133,7 @@ def _build_censoring_summary_table(
     pred_cols: Sequence[str] = (),
     factors_set: set[str] | frozenset[str] = frozenset(),
     event_indicator: str | None = None,
+    time_unit: str | None = None,
 ) -> None:
     cols: list[jasp.TableColumn] = [jasp.TableColumn(key="type", label="", type="string")]
     has_sub = bool(subgroup_cols)
@@ -3160,19 +3167,19 @@ def _build_censoring_summary_table(
             keep_all &= np.isfinite(col_to_float_array(ser))
 
     if opts.censoring_type == "interval":
-        t1_a = col_to_float_array(df_all[opts.interval_start])
-        t2_a = col_to_float_array(df_all[opts.interval_end])
+        t1_a = col_to_float_array(df_all[opts.interval_start], duration_unit=time_unit)
+        t2_a = col_to_float_array(df_all[opts.interval_end], duration_unit=time_unit)
         t1_a = np.where(np.isinf(t1_a), np.nan, t1_a)
         t2_a = np.where(np.isinf(t2_a), np.nan, t2_a)
         keep_all &= np.isfinite(t1_a) | np.isfinite(t2_a)
     else:
         ev_a = recode_event_indicator(df_all[opts.event_status], eff_ev_ind)
         if opts.censoring_type == "counting":
-            t1_a = col_to_float_array(df_all[opts.interval_start])
-            t2_a = col_to_float_array(df_all[opts.interval_end])
+            t1_a = col_to_float_array(df_all[opts.interval_start], duration_unit=time_unit)
+            t2_a = col_to_float_array(df_all[opts.interval_end], duration_unit=time_unit)
             keep_all &= np.isfinite(t1_a) & np.isfinite(t2_a) & np.isfinite(ev_a)
         else:
-            t1_a = col_to_float_array(df_all[opts.time_to_event])
+            t1_a = col_to_float_array(df_all[opts.time_to_event], duration_unit=time_unit)
             keep_all &= np.isfinite(t1_a) & np.isfinite(ev_a)
 
     df_clean = df_all[np.flatnonzero(keep_all).tolist()]
@@ -3180,8 +3187,8 @@ def _build_censoring_summary_table(
     def _rows_for(sub_df: pl.DataFrame) -> list[dict[str, Any]]:
         w = col_to_float_array(sub_df[opts.weights]) if opts.weights else None
         if opts.censoring_type == "interval":
-            t1 = col_to_float_array(sub_df[opts.interval_start])
-            t2 = col_to_float_array(sub_df[opts.interval_end])
+            t1 = col_to_float_array(sub_df[opts.interval_start], duration_unit=time_unit)
+            t2 = col_to_float_array(sub_df[opts.interval_end], duration_unit=time_unit)
             t1 = np.where(np.isinf(t1), np.nan, t1)
             t2 = np.where(np.isinf(t2), np.nan, t2)
             return censoring_summary_rows("interval", t_start=t1, t_end=t2, weights=w)
@@ -3241,19 +3248,19 @@ def _prediction_percentiles(opts: ParametricSurvivalOptions) -> np.ndarray:
     return np.unique(np.sort(np.asarray(raw, dtype=np.float64)) / 100.0)
 
 
-def _extract_surv_times(df: pl.DataFrame, opts: ParametricSurvivalOptions) -> np.ndarray:
+def _extract_surv_times(df: pl.DataFrame, opts: ParametricSurvivalOptions, *, time_unit: str | None = None) -> np.ndarray:
     if opts.censoring_type in ("counting", "interval"):
-        t1 = col_to_float_array(df[opts.interval_start])
-        t2 = col_to_float_array(df[opts.interval_end])
+        t1 = col_to_float_array(df[opts.interval_start], duration_unit=time_unit)
+        t2 = col_to_float_array(df[opts.interval_end], duration_unit=time_unit)
         all_t = np.concatenate([t1[np.isfinite(t1)], t2[np.isfinite(t2)]])
     else:
-        t1 = col_to_float_array(df[opts.time_to_event])
+        t1 = col_to_float_array(df[opts.time_to_event], duration_unit=time_unit)
         all_t = t1[np.isfinite(t1)]
     return all_t
 
 
-def _prediction_times(opts: ParametricSurvivalOptions, df_fit: pl.DataFrame, *, for_plot: bool) -> np.ndarray:
-    times_obs = _extract_surv_times(df_fit, opts)
+def _prediction_times(opts: ParametricSurvivalOptions, df_fit: pl.DataFrame, *, for_plot: bool, time_unit: str | None = None) -> np.ndarray:
+    times_obs = _extract_surv_times(df_fit, opts, time_unit=time_unit)
     pos_t = times_obs[times_obs > 0.0]
     min_t = float(np.min(pos_t)) if len(pos_t) > 0 else 1e-3
     max_t = float(np.max(times_obs)) if len(times_obs) > 0 else 1.0
@@ -3581,14 +3588,14 @@ def _covariate_group_values(
 # ---------------------------------------------------------------------------
 
 
-def _canvas_spec(canvas_name: str) -> dict[str, Any]:
+def _canvas_spec(canvas_name: str, *, time_unit: str | None = None) -> dict[str, Any]:
     c = (canvas_name or "weibull").lower()
     if c == "exponential":
         return {
             "name": "exponential",
             "label": "exponential",
             "log_x": False,
-            "x_title": "Time",
+            "x_title": format_time_label("Time", time_unit),
             "y_title": "Failure Probability (exponential scale)",
             "transform": lambda p: -np.log1p(-np.clip(p, 1e-12, 1.0 - 1e-12)),
             "ticks_p": [0.1, 0.3, 0.5, 0.7, 0.8, 0.9, 0.95, 0.99],
@@ -3598,7 +3605,7 @@ def _canvas_spec(canvas_name: str) -> dict[str, Any]:
             "name": "lognormal",
             "label": "log-normal",
             "log_x": True,
-            "x_title": "Time (log scale)",
+            "x_title": format_time_label("Time (log scale)", time_unit),
             "y_title": "Failure Probability (log-normal scale)",
             "transform": lambda p: stats.norm.ppf(np.clip(p, 1e-12, 1.0 - 1e-12)),
             "ticks_p": [0.001, 0.01, 0.05, 0.1, 0.2, 0.5, 0.8, 0.9, 0.95, 0.99],
@@ -3608,7 +3615,7 @@ def _canvas_spec(canvas_name: str) -> dict[str, Any]:
             "name": "loglogistic",
             "label": "log-logistic",
             "log_x": True,
-            "x_title": "Time (log scale)",
+            "x_title": format_time_label("Time (log scale)", time_unit),
             "y_title": "Failure Probability (log-logistic scale)",
             "transform": lambda p: np.log(np.clip(p, 1e-12, 1.0 - 1e-12) / (1.0 - np.clip(p, 1e-12, 1.0 - 1e-12))),
             "ticks_p": [0.001, 0.01, 0.05, 0.1, 0.2, 0.5, 0.8, 0.9, 0.95, 0.99],
@@ -3617,7 +3624,7 @@ def _canvas_spec(canvas_name: str) -> dict[str, Any]:
         "name": "weibull",
         "label": "Weibull",
         "log_x": True,
-        "x_title": "Time (log scale)",
+        "x_title": format_time_label("Time (log scale)", time_unit),
         "y_title": "Failure Probability (Weibull scale)",
         "transform": lambda p: np.log(-np.log1p(-np.clip(p, 1e-12, 1.0 - 1e-12))),
         "ticks_p": [0.001, 0.01, 0.05, 0.1, 0.2, 0.5, 0.8, 0.9, 0.95, 0.99],
@@ -3793,11 +3800,12 @@ def _compute_residuals_for_fit(
     eta = np.asarray(fit["eta"], dtype=np.float64).reshape(1, -1)
     params = {k: v.ravel() for k, v in _project_params(fit, X_map, eta).items()}
 
+    tu = fit.get("time_unit")
     if opts.censoring_type == "counting":
-        t_stop = col_to_float_array(df_fit[opts.interval_end])
-        t_start = col_to_float_array(df_fit[opts.interval_start])
+        t_stop = col_to_float_array(df_fit[opts.interval_end], duration_unit=tu)
+        t_start = col_to_float_array(df_fit[opts.interval_start], duration_unit=tu)
     else:
-        t_stop = col_to_float_array(df_fit[opts.time_to_event])
+        t_stop = col_to_float_array(df_fit[opts.time_to_event], duration_unit=tu)
         t_start = np.zeros(n, dtype=np.float64)
 
     if res_type == "response":
@@ -3940,6 +3948,12 @@ def parametric_survival_analysis(
         lvls = jasp.factor_levels(df_base[opts.event_status])
         eff_event_ind = lvls[1] if len(lvls) >= 2 else (lvls[0] if lvls else "1")
 
+    time_unit_all = resolve_time_unit_for_columns(
+        data,
+        df_base,
+        *([opts.interval_start, opts.interval_end] if c_type in ("interval", "counting") else [opts.time_to_event]),
+    )
+
     # Censoring Summary Table
     if opts.censoring_summary:
         _build_censoring_summary_table(
@@ -3951,6 +3965,7 @@ def parametric_survival_analysis(
             pred_cols=all_pred_vars,
             factors_set=factors_set,
             event_indicator=eff_event_ind,
+            time_unit=time_unit_all,
         )
 
     # ------------------------------------------------------------------
@@ -4921,7 +4936,7 @@ def _run_variable_grid_predictions(
                             if len(at_vals) == 0:
                                 at_vals = np.array([0.25, 0.5, 0.75])
                         else:
-                            at_vals = _prediction_times(opts, sc["df_fit"], for_plot=True)
+                            at_vals = _prediction_times(opts, sc["df_fit"], for_plot=True, time_unit=e.fit.get("time_unit"))
 
                         pop_mode = opts.predictions_unassigned_reference_values == "population"
                         if is_ratio:
@@ -5010,13 +5025,14 @@ def _run_variable_grid_predictions(
                                 })
 
                         # Optional Kaplan-Meier overlay (right censoring + time axis + survival/failure prob)
+                        tu_e = e.fit.get("time_unit")
                         if (
                             opts.predictions_display_kaplan_meier
                             and opts.censoring_type == "right"
                             and is_t
                             and mtype in ("survival", "failure")
                         ):
-                            t_obs = col_to_float_array(sc["df_fit"][opts.time_to_event])
+                            t_obs = col_to_float_array(sc["df_fit"][opts.time_to_event], duration_unit=tu_e)
                             e_obs = recode_event_indicator(sc["df_fit"][opts.event_status], opts.event_indicator)
                             km = kaplan_meier_fit(t_obs, e_obs, weights=sc["w_fit"])
                             t_km = np.concatenate([[0.0], km["time"]])
@@ -5029,7 +5045,7 @@ def _run_variable_grid_predictions(
 
                         # Optional censoring rug marks
                         if opts.predictions_display_censoring_events and opts.censoring_type == "right" and is_t and mtype not in ("quantile", "mean", "median"):
-                            t_obs = col_to_float_array(sc["df_fit"][opts.time_to_event])
+                            t_obs = col_to_float_array(sc["df_fit"][opts.time_to_event], duration_unit=tu_e)
                             e_obs = recode_event_indicator(sc["df_fit"][opts.event_status], opts.event_indicator)
                             c_times = t_obs[(e_obs == 0.0) & np.isfinite(t_obs)]
                             for ct in c_times:
@@ -5037,7 +5053,7 @@ def _run_variable_grid_predictions(
 
                         # Optional observed event times on predictor plot
                         if opts.predictions_display_observed_data and (not is_t) and opts.censoring_type == "right" and mtype in ("quantile", "mean", "median"):
-                            t_obs = col_to_float_array(sc["df_fit"][opts.time_to_event])
+                            t_obs = col_to_float_array(sc["df_fit"][opts.time_to_event], duration_unit=tu_e)
                             e_obs = recode_event_indicator(sc["df_fit"][opts.event_status], opts.event_indicator)
                             x_obs = col_to_str_list(sc["df_fit"][ax_var]) if x_is_cat else col_to_float_array(sc["df_fit"][ax_var])
                             for oi in range(len(t_obs)):
@@ -5051,8 +5067,11 @@ def _run_variable_grid_predictions(
                         continue
 
                     # Build clean theme-free Vega-Lite v6 Altair chart
-                    x_title = ("Lifetime percentile (%)" if mtype == "quantile" else "Time") if is_t else display_map.get(ax_var, jg.decode_label(ax_var))
+                    tu_pg = pg_entries[0].fit.get("time_unit") if (pg_entries and pg_entries[0].fit is not None) else None
+                    x_title = ("Lifetime percentile (%)" if mtype == "quantile" else format_time_label("Time", tu_pg)) if is_t else display_map.get(ax_var, jg.decode_label(ax_var))
                     y_title = mtitle.replace("Predicted ", "")
+                    if mtype in ("quantile", "mean", "median", "rmst") and tu_pg:
+                        y_title = format_time_label(y_title, tu_pg)
                     y_scale_type = "linear"
                     if mtype in ("quantile", "mean", "median") and opts.predictions_survival_time_y_axis_scale == "log":
                         y_scale_type = "log"
@@ -5280,7 +5299,7 @@ def _run_variable_grid_predictions(
                     assert e.fit is not None
                     ax_var = x_vars[0]
                     sc = _build_scenarios_for_axis(e, ax_var, for_plot=False)
-                    at_vals = _prediction_times(opts, sc["df_fit"], for_plot=False)
+                    at_vals = _prediction_times(opts, sc["df_fit"], for_plot=False, time_unit=e.fit.get("time_unit"))
                     pop_mode = opts.predictions_unassigned_reference_values == "population"
                     m_res = []
                     for mid, mtype, mtitle in g_tm:
@@ -5315,6 +5334,7 @@ def _run_variable_grid_predictions(
                         opts=opts,
                         display_map=display_map,
                         factors_set=factors_set,
+                        time_unit=e.fit.get("time_unit"),
                     )
 
 
@@ -5329,6 +5349,7 @@ def _emit_prediction_table(
     opts: ParametricSurvivalOptions,
     display_map: Mapping[str, str],
     factors_set: set[str],
+    time_unit: str | None = None,
 ) -> None:
     first_type = measure_results[0][1]
     is_scalar = first_type in ("mean", "median")
@@ -5349,7 +5370,7 @@ def _emit_prediction_table(
     if not wide and not is_scalar:
         cols.append(jasp.TableColumn(
             key="at",
-            label="Percentile" if first_type == "quantile" else "Time",
+            label="Percentile" if first_type == "quantile" else format_time_label("Time", time_unit),
             type="number",
         ))
 
@@ -5480,7 +5501,7 @@ def _run_contour_predictions(
                 at_val = np.array([p_use])
                 at_note = f" (Percentile: {100.0 * p_use:g}%)"
             else:
-                ts = _prediction_times(opts, df_fit, for_plot=False)
+                ts = _prediction_times(opts, df_fit, for_plot=False, time_unit=e.fit.get("time_unit"))
                 ts_pos = ts[ts > 0.0]
                 t_use = float(ts_pos[len(ts_pos) // 2]) if len(ts_pos) > 0 else 1.0
                 at_val = np.array([t_use])
@@ -5778,7 +5799,7 @@ def _run_custom_predictions(
             elif mtype == "quantile":
                 at_vals = _prediction_percentiles(opts)
             else:
-                at_vals = _prediction_times(opts, df_fit, for_plot=False)
+                at_vals = _prediction_times(opts, df_fit, for_plot=False, time_unit=e.fit.get("time_unit"))
 
             est, lcl, ucl = _predict_design_scenarios(
                 e.fit, X_new, mtype, at_vals,
@@ -5793,7 +5814,7 @@ def _run_custom_predictions(
                 wide = opts.predictions_output_table_format == "wide" and (not is_scalar) and (len(at_vals) <= 12)
                 cols: list[jasp.TableColumn] = [jasp.TableColumn(key="obs", label="Observation", type="int")]
                 if (not wide) and (not is_scalar):
-                    cols.append(jasp.TableColumn(key="at", label="Percentile" if mtype == "quantile" else "Time", type="number"))
+                    cols.append(jasp.TableColumn(key="at", label="Percentile" if mtype == "quantile" else format_time_label("Time", e.fit.get("time_unit")), type="number"))
                 for vi, v in enumerate(m_vars):
                     cols.append(jasp.TableColumn(
                         key=f"p_{vi}",
@@ -5989,15 +6010,16 @@ def _run_diagnostics(
                 res = _compute_residuals_for_fit(e.fit, df_fit, opts, display_map, res_type)
                 rids = df_fit["__row_id"].to_list() if "__row_id" in df_fit.columns else list(range(df_fit.height))
 
+                tu_d = e.fit.get("time_unit")
                 if opts.residual_plot_residual_vs_time and opts.censoring_type == "right":
-                    t_obs = col_to_float_array(df_fit[opts.time_to_event])
+                    t_obs = col_to_float_array(df_fit[opts.time_to_event], duration_unit=tu_d)
                     ok = np.isfinite(t_obs) & np.isfinite(res)
                     if np.any(ok):
                         ch = jg.residuals_plot(
                             fitted=t_obs[ok],
                             residuals=res[ok],
                             row_ids=[rids[i] for i in np.flatnonzero(ok)],
-                            x_label="Time",
+                            x_label=format_time_label("Time", tu_d),
                             y_label=res_label,
                             add_smooth=False,
                             zero_line=(res_type == "response"),
@@ -6014,7 +6036,7 @@ def _run_diagnostics(
                             fitted=pred_m[ok],
                             residuals=res[ok],
                             row_ids=[rids[i] for i in np.flatnonzero(ok)],
-                            x_label="Predicted Mean Survival Time",
+                            x_label=format_time_label("Predicted Mean Survival Time", tu_d),
                             y_label=res_label,
                             add_smooth=False,
                             zero_line=(res_type == "response"),
@@ -6123,8 +6145,9 @@ def _run_diagnostics(
             (f"{e.dist_label}" if len(entries) > 1 else "", [e]) for e in entries
         ]
         for dg_idx, (dg_lbl, dg_entries) in enumerate(d_groups):
+            tu_dg = dg_entries[0].fit.get("time_unit") if (dg_entries and dg_entries[0].fit is not None) else None
             first_df, first_w = df_for_entry(dg_entries[0])
-            times_obs = _extract_surv_times(first_df, opts)
+            times_obs = _extract_surv_times(first_df, opts, time_unit=tu_dg)
             pos_t = times_obs[np.isfinite(times_obs) & (times_obs > 0.0)]
             if len(pos_t) == 0:
                 continue
@@ -6134,13 +6157,13 @@ def _run_diagnostics(
             t_grid = np.exp(np.linspace(math.log(max(tmin, 1e-8)), math.log(tmax), 120)) if log_x else np.linspace(0.0, tmax * 1.05, 120)
 
             layers: list[alt.Chart] = []
-            x_title = "Time (log scale)" if log_x else "Time"
+            x_title = format_time_label("Time (log scale)" if log_x else "Time", tu_dg)
             y_title = "Density"
             x_scale = alt.Scale(type="log") if log_x else alt.Scale(type="linear")
 
             # Optional KM-weighted observed density histogram (matches .sapmObservedDensity!)
             if opts.density_plot_observed_data and opts.censoring_type == "right":
-                t_raw = col_to_float_array(first_df[opts.time_to_event])
+                t_raw = col_to_float_array(first_df[opts.time_to_event], duration_unit=tu_dg)
                 e_raw = recode_event_indicator(first_df[opts.event_status], opts.event_indicator)
                 ok_h = np.isfinite(t_raw) & (t_raw > 0.0 if log_x else t_raw >= 0.0) & np.isfinite(e_raw)
                 if np.sum(ok_h) >= 2:
@@ -6257,7 +6280,8 @@ def _run_diagnostics(
             )
             return
 
-        canvas = _canvas_spec(opts.probability_plot_canvas)
+        tu_pp = entries[0].fit.get("time_unit") if (entries and entries[0].fit is not None) else None
+        canvas = _canvas_spec(opts.probability_plot_canvas, time_unit=tu_pp)
         merge_d = opts.probability_plot_merge_plots_across_distributions and len({e.dist for e in entries}) > 1
         merge_sub = opts.probability_plot_merge_plots_across_subgroups and len({e.subgroup_key for e in entries}) > 1
         if merge_d or merge_sub:
@@ -6353,8 +6377,9 @@ def _run_diagnostics(
                             X_ref[pname] = np.zeros((1, 0))
 
                     # Empirical points (right-censored rank-adjusted or interval-censored Turnbull)
+                    tu_st = e.fit.get("time_unit")
                     if opts.censoring_type == "right":
-                        t_st = col_to_float_array(st_df[opts.time_to_event])
+                        t_st = col_to_float_array(st_df[opts.time_to_event], duration_unit=tu_st)
                         ev_st = recode_event_indicator(st_df[opts.event_status], opts.event_indicator)
                         # AFT reference-time adjustment when covariates vary within stratum
                         t_disp = t_st.copy()
@@ -6402,8 +6427,8 @@ def _run_diagnostics(
                         pos_times = t_disp[np.isfinite(t_disp) & (t_disp > 0.0)]
                     else:
                         # Interval censoring -> Turnbull NPMLE empirical points
-                        t1_st = col_to_float_array(st_df[opts.interval_start])
-                        t2_st = col_to_float_array(st_df[opts.interval_end])
+                        t1_st = col_to_float_array(st_df[opts.interval_start], duration_unit=tu_st)
+                        t2_st = col_to_float_array(st_df[opts.interval_end], duration_unit=tu_st)
                         tb = turnbull_fit(t1_st, t2_st, weights=st_w)
                         if opts.probability_plot_empirical_points and len(tb["time"]) > 0:
                             fp = np.clip(1.0 - tb["surv"], 1e-6, 1.0 - 1e-6)

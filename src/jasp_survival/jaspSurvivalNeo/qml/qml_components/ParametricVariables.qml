@@ -56,6 +56,7 @@ VariablesForm
 		name:				"intervalStart"
 		title:				qsTr("Interval Start")
 		allowedColumns:		["scale"]
+		allowedDataTypes:	["duration", "number"]
 		singleVariable:		true
 		visible:			intervalCensoring || countingCensoring
 		property bool active:	intervalCensoring  || countingCensoring
@@ -68,6 +69,7 @@ VariablesForm
 		name:				"intervalEnd"
 		title:				qsTr("Interval End")
 		allowedColumns:		["scale"]
+		allowedDataTypes:	["duration", "number"]
 		singleVariable:		true
 		visible:			intervalCensoring || countingCensoring
 		property bool active:	intervalCensoring || countingCensoring
@@ -80,6 +82,7 @@ VariablesForm
 		name:				"timeToEvent"
 		title:				qsTr("Time to Event")
 		allowedColumns:		["scale"]
+		allowedDataTypes:	["duration", "number"]
 		singleVariable:		true
 		visible:			rightCensoring
 		property bool active:	rightCensoring

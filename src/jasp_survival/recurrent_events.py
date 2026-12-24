@@ -24,6 +24,8 @@ from ._common import (
     col_to_float_array,
     col_to_str_list,
     emit_aligned_output_columns,
+    format_time_label,
+    resolve_time_unit_for_columns,
     safe_float,
     slug,
     unwrap_qml,
@@ -1770,8 +1772,11 @@ def _build_prediction_chart(
     x_log = opts.predictionsXAxisTransformation == "log"
     y_log = opts.predictionsYAxisScale == "log"
     is_prob = measure in ("survivalProbability", "failureProbability", "missionReliability")
-    x_title = "Mission start time" if measure == "missionReliability" else "Time"
+    tu = fits[0].get("time_unit") if fits else None
+    x_title = format_time_label("Mission start time" if measure == "missionReliability" else "Time", tu)
     y_title = _MEASURE_LABELS[measure]
+    if measure in ("cumulativeMeanTimeBetweenEvents", "instantaneousMeanTimeBetweenEvents") and tu:
+        y_title = format_time_label(y_title, tu)
     group_order = [f["label"] for f in fits]
     multi = len(group_order) > 1
 
@@ -2207,6 +2212,7 @@ def _emit_statistics_tables(
     method: str,
 ) -> None:
     fit_issues = any(bool(f.get("error")) or bool(f.get("warnings")) for f in all_fits)
+    tu = all_fits[0].get("time_unit") if all_fits else None
 
     # 1. Data Summary
     if opts.dataSummary:
@@ -2217,10 +2223,10 @@ def _emit_statistics_tables(
             [
                 jasp.TableColumn(key="intervals", label="Intervals", type="int"),
                 jasp.TableColumn(key="events", label="Events", type="int"),
-                jasp.TableColumn(key="time", label="Follow-up Time", type="number"),
+                jasp.TableColumn(key="time", label=format_time_label("Follow-up Time", tu), type="number"),
                 jasp.TableColumn(
                     key="cumulativeMeanTimeBetweenEvents",
-                    label="Cumulative Mean Time Between Events",
+                    label=format_time_label("Cumulative Mean Time Between Events", tu),
                     type="number",
                 ),
             ]
@@ -2467,7 +2473,7 @@ def _emit_statistics_tables(
             cols.extend(
                 [
                     jasp.TableColumn(key="changePoint", label="Change Point", type="int"),
-                    jasp.TableColumn(key="time", label="Time", type="number"),
+                    jasp.TableColumn(key="time", label=format_time_label("Time", tu), type="number"),
                     jasp.TableColumn(
                         key="logTimeSe", label="Standard Error (Log Time)", type="number"
                     ),
@@ -2764,8 +2770,12 @@ def _emit_prediction_table(
                 )
 
     rows: list[dict[str, Any]] = []
+    tu_pt = valid_fits[0].get("time_unit") if valid_fits else None
     if not wide:
-        time_lbl = "Mission Start Time" if list(measures) == ["missionReliability"] else "Time"
+        time_lbl = format_time_label(
+            "Mission Start Time" if list(measures) == ["missionReliability"] else "Time",
+            tu_pt,
+        )
         cols.append(jasp.TableColumn(key="time", label=time_lbl, type="number"))
         for m in measures:
             prefix = f"{m}." if merged else ""
@@ -3002,7 +3012,7 @@ def _emit_single_residual_plot(
         else:
             if kind == "time":
                 x_vals = np.asarray(fit["time"], dtype=np.float64)
-                x_lbl = "Time"
+                x_lbl = format_time_label("Time", fit.get("time_unit"))
             elif res_type == "regression":
                 x_vals = np.asarray(fit["reg_fitted"], dtype=np.float64)
                 x_lbl = (
@@ -3146,7 +3156,8 @@ def recurrent_event_analysis(data: jasp.Dataset, opts: RecurrentEventOptions) ->
         return report
 
     raw_row_ids = [int(r) for r in df["__row_id"].to_list()]
-    time_arr = col_to_float_array(df[opts.time])
+    time_unit = resolve_time_unit_for_columns(data, df, opts.time)
+    time_arr = col_to_float_array(df[opts.time], duration_unit=time_unit)
     has_missing = bool(df[opts.time].null_count() > 0 or np.any(np.isnan(time_arr)))
 
     counts_arr: np.ndarray | None = None
@@ -3233,6 +3244,7 @@ def recurrent_event_analysis(data: jasp.Dataset, opts: RecurrentEventOptions) ->
         fit_rec["label"] = label
         fit_rec["rows"] = row_idxs
         fit_rec["raw_row_ids"] = [raw_row_ids[i] for i in row_idxs]
+        fit_rec["time_unit"] = time_unit
         fit_rec["summary_intervals"] = len(row_idxs)
         fit_rec["summary_events"] = int(round(sum(sub_counts)))
         fit_rec["summary_follow_up"] = (

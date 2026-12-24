@@ -38,6 +38,7 @@ Form
 			name:				"timeToEvent"
 			title:				qsTr("Time to Event")
 			allowedColumns:		["scale"]
+			allowedDataTypes:	["duration", "number"]
 			singleVariable:		true
 			info: qsTr("Select the variable that represents the time until the event or censoring occurs.")
 		}

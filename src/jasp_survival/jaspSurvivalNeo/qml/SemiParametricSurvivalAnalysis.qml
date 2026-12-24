@@ -41,6 +41,7 @@ Form
 			name:				"intervalStart"
 			title:				qsTr("Interval Start")
 			allowedColumns:		["scale"]
+			allowedDataTypes:	["duration", "number"]
 			singleVariable:		true
 			visible:			censoringTypeCounting.checked
 			property bool active:	censoringTypeCounting.checked
@@ -53,6 +54,7 @@ Form
 			name:				"intervalEnd"
 			title:				qsTr("Interval End")
 			allowedColumns:		["scale"]
+			allowedDataTypes:	["duration", "number"]
 			singleVariable:		true
 			visible:			censoringTypeCounting.checked
 			property bool active:	censoringTypeCounting.checked
@@ -65,6 +67,7 @@ Form
 			name:				"timeToEvent"
 			title:				qsTr("Time to Event")
 			allowedColumns:		["scale"]
+			allowedDataTypes:	["duration", "number"]
 			singleVariable:		true
 			visible:			censoringTypeRight.checked
 			property bool active:	censoringTypeRight.checked

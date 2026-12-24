@@ -23,11 +23,14 @@ from ._common import (
     coerce_single_str,
     coerce_str_list,
     col_to_float_array,
+    col_to_str_list,
     decode_col,
     emit_aligned_output_columns,
+    format_time_label,
     is_whole_number,
     kaplan_meier_fit,
     recode_event_indicator,
+    resolve_time_unit_for_columns,
     safe_float,
     slug,
     unwrap_qml,
@@ -357,7 +360,7 @@ def _build_design_matrix(
     for col in referenced:
         if col in fac_set or col in strat_set:
             lvls = jasp.factor_levels(df[col])
-            raw = ["" if v is None else str(v) for v in df[col].cast(pl.Utf8).to_list()]
+            raw = ["" if v is None else str(v) for v in col_to_str_list(df[col])]
             present = set(raw)
             ordered = [lv for lv in lvls if lv in present]
             for v in raw:
@@ -2637,12 +2640,15 @@ def _fit_cox_models_step(
             keep_mask &= ~nan_m
 
     # Also check string-encoded numbers / missing in numeric columns
-    num_cols = ([start_col, end_col] if is_counting else [time_col]) + list(covariates) + (
+    time_cols = [start_col, end_col] if is_counting else [time_col]
+    time_unit = resolve_time_unit_for_columns(view, df_raw, *time_cols)
+    time_col_set = set(c for c in time_cols if c)
+    num_cols = time_cols + list(covariates) + (
         [weights_col] if weights_col else []
     )
     for col in dict.fromkeys(num_cols):
         if col:
-            arr = col_to_float_array(df_raw[col])
+            arr = col_to_float_array(df_raw[col], duration_unit=time_unit if col in time_col_set else None)
             keep_mask &= ~np.isnan(arr)
 
     ind_resolved = resolve_event_indicator(df_raw[event_col], event_indicator)
@@ -2659,8 +2665,8 @@ def _fit_cox_models_step(
     n = len(kept_indices)
 
     if is_counting:
-        t_start = col_to_float_array(df[start_col])
-        t_end = col_to_float_array(df[end_col])
+        t_start = col_to_float_array(df[start_col], duration_unit=time_unit)
+        t_end = col_to_float_array(df[end_col], duration_unit=time_unit)
         if not (bool(np.all(np.isfinite(t_start))) and bool(np.all(np.isfinite(t_end)))):
             raise ValueError("Interval start and end times must be finite.")
         if bool(np.any(t_start < 0.0)) or bool(np.any(t_end < 0.0)):
@@ -2668,7 +2674,7 @@ def _fit_cox_models_step(
         if bool(np.any(t_start >= t_end)):
             raise ValueError("The end time must be larger than the start time.")
     else:
-        t_end = col_to_float_array(df[time_col])
+        t_end = col_to_float_array(df[time_col], duration_unit=time_unit)
         t_start = np.full(n, -np.inf, dtype=np.float64)
         if not bool(np.all(np.isfinite(t_end))) or bool(np.any(t_end < 0.0)):
             raise ValueError("Time to event must contain only finite non-negative values.")
@@ -2699,12 +2705,12 @@ def _fit_cox_models_step(
 
     cluster_ids: list[str] | None = None
     if cluster_col and not frailty_col:
-        cluster_ids = ["" if v is None else str(v) for v in df[cluster_col].cast(pl.Utf8).to_list()]
+        cluster_ids = ["" if v is None else str(v) for v in col_to_str_list(df[cluster_col])]
 
     has_frailty = bool(frailty_col)
     if has_frailty:
         f_lvls_all = jasp.factor_levels(df[frailty_col])
-        f_raw = ["" if v is None else str(v) for v in df[frailty_col].cast(pl.Utf8).to_list()]
+        f_raw = ["" if v is None else str(v) for v in col_to_str_list(df[frailty_col])]
         present = set(f_raw)
         frail_levels = [lv for lv in f_lvls_all if lv in present]
         for v in f_raw:
@@ -2805,6 +2811,7 @@ def _fit_cox_models_step(
         "surv_curves": surv_curves,
         "censoring_rows": cens_rows,
         "nuisance_display": nuisance_display,
+        "time_unit": time_unit,
     }
 
 
@@ -2917,13 +2924,14 @@ def _cox_residuals_step(cox_res: dict[str, Any], residual_type: str) -> dict[str
 # ---------------------------------------------------------------------------
 
 
-def _build_zph_plot(item: dict[str, Any]) -> alt.LayerChart | alt.Chart:
+def _build_zph_plot(item: dict[str, Any], *, time_unit: str | None = None) -> alt.LayerChart | alt.Chart:
     """Build Grambsch-Therneau `Beta(t)` proportional hazards diagnostic plot."""
     x_pts = item["x"]
     y_pts = item["y"]
     t_pts = item["time"]
     transform = item["transform"]
-    x_title = "Time (log scale)" if transform == "log" else "Time"
+    x_title = format_time_label("Time (log scale)" if transform == "log" else "Time", time_unit)
+    time_tt = format_time_label("Time", time_unit)
     y_title = "Beta(t)"
 
     # For log transform, display exp(x) on log axis matching R `plot.cox.zph`
@@ -2979,7 +2987,7 @@ def _build_zph_plot(item: dict[str, Any]) -> alt.LayerChart | alt.Chart:
             x=alt.X("x:Q", title=x_title, scale=x_scale),
             y=alt.Y("y:Q", title=y_title),
             tooltip=[
-                alt.Tooltip("time:Q", title="Time", format=".3f"),
+                alt.Tooltip("time:Q", title=time_tt, format=".3f"),
                 alt.Tooltip("y:Q", title="Beta(t)", format=".4f"),
             ],
         )
@@ -3111,15 +3119,22 @@ def _build_estimate_rows(
         se_eff = math.sqrt(max(0.0, float(var[i, i]))) if math.isfinite(est) else float("nan")
 
         if hr:
+            def _exp_safe(x: float) -> float:
+                if x > 709.0:
+                    return float("inf")
+                if x < -745.0:
+                    return 0.0
+                return math.exp(x)
+
             row: dict[str, Any] = {
                 "model": model_label if len(rows) == 0 else "",
                 "param": pname,
-                "est": safe_float(math.exp(est)) if math.isfinite(est) else None,
+                "est": safe_float(_exp_safe(est)) if math.isfinite(est) else None,
             }
             if include_ci:
                 if math.isfinite(est) and math.isfinite(se_eff):
-                    row["lower"] = safe_float(math.exp(est - z_crit * se_eff))
-                    row["upper"] = safe_float(math.exp(est + z_crit * se_eff))
+                    row["lower"] = safe_float(_exp_safe(est - z_crit * se_eff))
+                    row["upper"] = safe_float(_exp_safe(est + z_crit * se_eff))
                 else:
                     row["lower"] = None
                     row["upper"] = None
@@ -3620,6 +3635,7 @@ def semi_parametric_survival_analysis(
             color_palette=opts.color_palette,
             strata_title=strata_title,
             show_censor_marks=False,
+            time_unit=cox_res.get("time_unit"),
         )
         report.plot(
             "survival_plot",
@@ -3661,7 +3677,7 @@ def semi_parametric_survival_analysis(
                     sub_zph.plot(
                         slug(f"ph_plot_{idx_p}"),
                         str(p_item["name"]),
-                        _build_zph_plot(p_item),
+                        _build_zph_plot(p_item, time_unit=cox_res.get("time_unit")),
                         width=450,
                         height=320,
                     )
@@ -3698,7 +3714,13 @@ def semi_parametric_survival_analysis(
                 sub_res.plot(
                     "residual_vs_time",
                     "Residuals vs. Time",
-                    _build_residual_scatter(x_time, vals, plot_rids, "Time", resid_label),
+                    _build_residual_scatter(
+                        x_time,
+                        vals,
+                        plot_rids,
+                        format_time_label("Time", cox_res.get("time_unit")),
+                        resid_label,
+                    ),
                     width=450,
                     height=320,
                 )

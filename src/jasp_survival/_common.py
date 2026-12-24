@@ -116,13 +116,145 @@ def slug(text: str) -> str:
     return jasp.slug_node_id(text)
 
 
-def col_to_float_array(series: pl.Series) -> np.ndarray:
-    if series.dtype in (
-        pl.Float64, pl.Float32, pl.Int64, pl.Int32, pl.Int16, pl.Int8,
-        pl.UInt64, pl.UInt32, pl.UInt16, pl.UInt8,
+_DURATION_UNIT_US: dict[str, float] = {
+    "ns": 1e-3,
+    "us": 1.0,
+    "ms": 1e3,
+    "s": 1e6,
+    "min": 60.0 * 1e6,
+    "h": 3600.0 * 1e6,
+    "d": 86400.0 * 1e6,
+}
+
+_TIME_UNIT_TO_US: dict[str, float] = {
+    "ns": 1e-3,
+    "us": 1.0,
+    "ms": 1e3,
+}
+
+
+def _duration_max_abs_us(series: pl.Series | None) -> float:
+    if series is None or not isinstance(series.dtype, pl.Duration):
+        return 0.0
+    tu = getattr(series.dtype, "time_unit", "us") or "us"
+    scale = _TIME_UNIT_TO_US.get(tu, 1.0)
+    non_null = series.drop_nulls()
+    if non_null.len() == 0:
+        return 0.0
+    arr = non_null.cast(pl.Int64).cast(pl.Float64).to_numpy(writable=False)
+    fin = arr[np.isfinite(arr)]
+    return float(np.max(np.abs(fin)) * scale) if len(fin) > 0 else 0.0
+
+
+def resolve_time_unit(meta: jasp.ColumnMeta | None, series: pl.Series | None = None) -> str | None:
+    """Resolve display/conversion unit for a survival time column (`Duration` or `unit_label`).
+
+    Returns `None` for plain numeric columns so existing outputs remain 100% unchanged.
+    """
+    is_dur_series = series is not None and isinstance(series.dtype, pl.Duration)
+    if meta is not None:
+        raw_du = (meta.duration_unit or "").strip().lower()
+        if raw_du in _DURATION_UNIT_US:
+            return raw_du
+        if meta.data_type == "duration" or is_dur_series:
+            return "d" if _duration_max_abs_us(series) >= _DURATION_UNIT_US["d"] else "s"
+        raw_ul = (meta.unit_label or "").strip()
+        if raw_ul:
+            return raw_ul
+    if is_dur_series:
+        return "d" if _duration_max_abs_us(series) >= _DURATION_UNIT_US["d"] else "s"
+    return None
+
+
+def resolve_time_unit_for_columns(
+    data: jasp.Dataset | jasp.DatasetView | None,
+    df: pl.DataFrame | None,
+    *cols: str,
+) -> str | None:
+    """Resolve a single consistent time unit across one or more survival time columns."""
+    valid_cols = [c for c in cols if c]
+    if not valid_cols:
+        return None
+    metas: list[tuple[str, jasp.ColumnMeta | None]] = []
+    for c in valid_cols:
+        m: jasp.ColumnMeta | None = None
+        if data is not None and c in data.columns:
+            try:
+                m = data.column_meta(c)
+            except Exception:
+                m = None
+        metas.append((c, m))
+    # 1. Explicit fixed duration_unit takes priority
+    for _, m in metas:
+        if m is not None:
+            raw_du = (m.duration_unit or "").strip().lower()
+            if raw_du in _DURATION_UNIT_US:
+                return raw_du
+    # 2. Any native Duration column: choose consistent "d" vs "s" across all provided columns
+    has_duration = False
+    max_us = 0.0
+    for c, m in metas:
+        ser = df[c] if (df is not None and c in df.columns) else None
+        if (m is not None and m.data_type == "duration") or (ser is not None and isinstance(ser.dtype, pl.Duration)):
+            has_duration = True
+            max_us = max(max_us, _duration_max_abs_us(ser))
+    if has_duration:
+        return "d" if max_us >= _DURATION_UNIT_US["d"] else "s"
+    # 3. Semantic unit_label on numeric time column
+    for _, m in metas:
+        if m is not None and m.unit_label and m.unit_label.strip():
+            return m.unit_label.strip()
+    return None
+
+
+def format_time_label(base: str, unit: str | None) -> str:
+    """Append `(<unit>)` to a time axis/table label when `unit` is set."""
+    if not unit:
+        return base
+    if f"({unit})" in base or f"({unit}," in base:
+        return base
+    if base.endswith(" (log scale)"):
+        stem = base[: -len(" (log scale)")]
+        return f"{stem} ({unit}, log scale)"
+    return f"{base} ({unit})"
+
+
+def col_to_float_array(
+    series: pl.Series,
+    *,
+    meta: jasp.ColumnMeta | None = None,
+    duration_unit: str | None = None,
+) -> np.ndarray:
+    """Convert a Polars Series (`Float`, `Int`, `Decimal`, `Duration`, `Boolean`, or string) to `float64`."""
+    dtype = series.dtype
+    if isinstance(dtype, pl.Duration):
+        unit = (duration_unit or "").strip().lower()
+        if unit not in _DURATION_UNIT_US:
+            unit = resolve_time_unit(meta, series) or "s"
+        tu = getattr(dtype, "time_unit", "us") or "us"
+        to_us = _TIME_UNIT_TO_US.get(tu, 1.0)
+        div_us = _DURATION_UNIT_US.get(unit, 1e6)
+        raw_num = np.array(series.cast(pl.Int64).cast(pl.Float64).to_numpy(writable=False), dtype=np.float64, copy=True)
+        return raw_num * (to_us / div_us)
+    if (
+        dtype
+        in (
+            pl.Float64,
+            pl.Float32,
+            pl.Int64,
+            pl.Int32,
+            pl.Int16,
+            pl.Int8,
+            pl.UInt64,
+            pl.UInt32,
+            pl.UInt16,
+            pl.UInt8,
+            pl.Boolean,
+        )
+        or isinstance(dtype, pl.Decimal)
     ):
         return np.array(series.cast(pl.Float64).to_numpy(writable=False), dtype=np.float64, copy=True)
-    raw = series.cast(pl.Utf8).to_list()
+    raw = col_to_str_list(series)
     out = np.full(len(raw), np.nan, dtype=np.float64)
     for i, v in enumerate(raw):
         if v is None:
@@ -138,6 +270,8 @@ def col_to_float_array(series: pl.Series) -> np.ndarray:
 
 
 def col_to_str_list(series: pl.Series) -> list[str | None]:
+    if isinstance(series.dtype, pl.Duration):
+        return [None if v is None else str(v) for v in series.to_list()]
     vals = series.cast(pl.Utf8).to_list()
     out: list[str | None] = []
     for v in vals:
