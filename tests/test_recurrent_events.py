@@ -9,7 +9,6 @@ from pathlib import Path
 
 import numpy as np
 import polars as pl
-import pyarrow as pa
 import pytest
 from scipy import optimize, stats
 
@@ -39,27 +38,15 @@ PIECEWISE_COUNTS = [6.0, 7.0, 8.0, 8.0, 8.0, 8.0, 9.0, 8.0, 4.0, 3.0, 4.0, 3.0, 
 
 
 def _make_dict_dataset(df: pl.DataFrame, path: Path, factor_orders: dict[str, list[str]]) -> jasp.Dataset:
-    """Create an Arrow IPC jasp.Dataset with explicit Arrow Dictionary factor level ordering."""
-    arrays = []
-    fields = []
-    for name in df.columns:
-        if name in factor_orders:
-            levels = factor_orders[name]
-            idx_map = {lv: i for i, lv in enumerate(levels)}
-            raw = df[name].to_list()
-            codes = pa.array([idx_map[v] if v is not None else None for v in raw], type=pa.int32())
-            dict_arr = pa.DictionaryArray.from_arrays(codes, pa.array(levels, type=pa.utf8()))
-            arrays.append(dict_arr)
-            fields.append(pa.field(name, dict_arr.type, metadata={b"jasp:type": b"nominal"}))
-        else:
-            arr = df[name].to_arrow()
-            arrays.append(arr)
-            fields.append(pa.field(name, arr.type, metadata={b"jasp:type": b"scale"}))
-    tbl = pa.Table.from_arrays(arrays, schema=pa.schema(fields))
-    with pa.OSFile(str(path), "wb") as sink:
-        with pa.ipc.new_file(sink, tbl.schema) as writer:
-            writer.write_table(tbl)
-    return jasp.Dataset(path, dataset_id="dict-ds")
+    """Create a `jasp-table-v3` `jasp.Dataset` with explicit ordered categorical factor levels."""
+    col_types = {name: ("nominal" if name in factor_orders else "scale") for name in df.columns}
+    return jasp.Dataset.from_polars(
+        df,
+        path,
+        dataset_id="dict-ds",
+        column_types=col_types,
+        levels=factor_orders,
+    )
 
 
 def _independent_power_law_profile_mle(time: list[float], counts: list[float]) -> float:

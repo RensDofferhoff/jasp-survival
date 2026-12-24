@@ -23,26 +23,12 @@ from pathlib import Path
 import subprocess
 from typing import Any
 
-import pyarrow as pa
-import pyarrow.ipc as pa_ipc
+import polars as pl
 import pytest
 
 import jasp
 import jasp.testing as jt
 from jasp_survival import MODULE
-
-
-def _d11(name: str) -> str:
-    return f"jasp_enc_hex_{name.encode('utf-8').hex()}_end"
-
-
-def _write_arrow(path: Path, fields: list[pa.Field], columns: list[pa.Array]) -> jasp.Dataset:
-    schema = pa.schema(fields)
-    table = pa.table(columns, schema=schema)
-    with pa.OSFile(str(path), "wb") as sink:
-        with pa_ipc.new_file(sink, schema) as writer:
-            writer.write_table(table)
-    return jasp.Dataset(path)
 
 
 def _walk_nodes(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -127,56 +113,38 @@ def _compile_vl6_node(specs: list[dict[str, Any]]) -> None:
 
 def test_nonparametric_duration_days_and_boolean_event_matches_float_parity(tmp_path: Path) -> None:
     """pl.Duration survival times + pl.Boolean events match float64 days identically and label '(d)'."""
-    t_tok = _d11("Follow Up")
-    e_tok = _d11("Died")
-    g_tok = _d11("Arm")
-
     days = [10, 20, 30, 40, 50, 60, 15, 25, 35, 45, 55, 70]
     events_bool = [True, False, True, True, False, True, True, True, False, True, True, False]
     arms_i64 = [1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2]
 
-    ds_dur = _write_arrow(
-        tmp_path / "km_dur.arrow",
-        [
-            pa.field(
-                t_tok,
-                pa.duration("us"),
-                metadata={
-                    b"jasp:measure": b"scale",
-                    b"jasp:display_name": b"Follow Up",
-                    b"jasp:duration_unit": b"d",
-                },
-            ),
-            pa.field(
-                e_tok,
-                pa.bool_(),
-                metadata={b"jasp:measure": b"nominal", b"jasp:display_name": b"Died"},
-            ),
-            pa.field(
-                g_tok,
-                pa.int64(),
-                metadata={b"jasp:measure": b"nominal", b"jasp:display_name": b"Arm"},
-            ),
-        ],
-        [
-            pa.array([datetime.timedelta(days=d) for d in days], type=pa.duration("us")),
-            pa.array(events_bool, type=pa.bool_()),
-            pa.array(arms_i64, type=pa.int64()),
-        ],
+    df_dur = pl.DataFrame(
+        {
+            "Follow Up": pl.Series("Follow Up", [datetime.timedelta(days=d) for d in days], dtype=pl.Duration("us")),
+            "Died": pl.Series("Died", events_bool, dtype=pl.Boolean),
+            "Arm": pl.Series("Arm", arms_i64, dtype=pl.Int64),
+        }
     )
+    ds_dur, d2t = jt.make_encoded_dataset(
+        df_dur,
+        tmp_path / "km_dur_v3",
+        dataset_id="km-dur",
+        column_types={"Follow Up": "scale", "Died": "nominal", "Arm": "nominal"},
+        column_formats={"Follow Up": {"duration_unit": "d"}},
+    )
+    t_tok = d2t["Follow Up"]
+    e_tok = d2t["Died"]
+    g_tok = d2t["Arm"]
 
-    ds_plain = _write_arrow(
-        tmp_path / "km_plain.arrow",
-        [
-            pa.field("t", pa.float64(), metadata={b"jasp:measure": b"scale"}),
-            pa.field("e", pa.int64(), metadata={b"jasp:measure": b"nominal"}),
-            pa.field("g", pa.int64(), metadata={b"jasp:measure": b"nominal"}),
-        ],
-        [
-            pa.array([float(d) for d in days], type=pa.float64()),
-            pa.array([1 if b else 0 for b in events_bool], type=pa.int64()),
-            pa.array(arms_i64, type=pa.int64()),
-        ],
+    ds_plain = jasp.Dataset.from_polars(
+        pl.DataFrame(
+            {
+                "t": pl.Series("t", [float(d) for d in days], dtype=pl.Float64),
+                "e": pl.Series("e", [1 if b else 0 for b in events_bool], dtype=pl.Int64),
+                "g": pl.Series("g", arms_i64, dtype=pl.Int64),
+            }
+        ),
+        tmp_path / "km_plain.json",
+        column_types={"t": "scale", "e": "nominal", "g": "nominal"},
     )
 
     res_dur = jt.run(
@@ -252,30 +220,34 @@ def test_cox_parametric_and_recurrent_with_duration_boolean_decimal_int64(tmp_pa
     dose_dec = [Decimal(f"{10 + (i % 6) * 2}.50") for i in range(n)]
     wt_i64 = [1 + (i % 2) for i in range(n)]
 
-    ds = _write_arrow(
-        tmp_path / "surv_rich.arrow",
-        [
-            pa.field("start", pa.duration("us"), metadata={b"jasp:measure": b"scale", b"jasp:duration_unit": b"h"}),
-            pa.field("stop", pa.duration("us"), metadata={b"jasp:measure": b"scale", b"jasp:duration_unit": b"h"}),
-            pa.field("elapsed", pa.duration("us"), metadata={b"jasp:measure": b"scale", b"jasp:duration_unit": b"h"}),
-            pa.field("event", pa.bool_(), metadata={b"jasp:measure": b"nominal"}),
-            pa.field("treated", pa.bool_(), metadata={b"jasp:measure": b"nominal"}),
-            pa.field(
-                "dose",
-                pa.decimal128(18, 2),
-                metadata={b"jasp:measure": b"scale", b"jasp:semantic": b"unit", b"jasp:unit_label": b"mg"},
-            ),
-            pa.field("w", pa.int64(), metadata={b"jasp:measure": b"scale"}),
-        ],
-        [
-            pa.array(start_us, type=pa.duration("us")),
-            pa.array(end_us, type=pa.duration("us")),
-            pa.array(dur_us, type=pa.duration("us")),
-            pa.array(events_b, type=pa.bool_()),
-            pa.array(arm_b, type=pa.bool_()),
-            pa.array(dose_dec, type=pa.decimal128(18, 2)),
-            pa.array(wt_i64, type=pa.int64()),
-        ],
+    ds = jasp.Dataset.from_polars(
+        pl.DataFrame(
+            {
+                "start": pl.Series("start", start_us, dtype=pl.Duration("us")),
+                "stop": pl.Series("stop", end_us, dtype=pl.Duration("us")),
+                "elapsed": pl.Series("elapsed", dur_us, dtype=pl.Duration("us")),
+                "event": pl.Series("event", events_b, dtype=pl.Boolean),
+                "treated": pl.Series("treated", arm_b, dtype=pl.Boolean),
+                "dose": pl.Series("dose", dose_dec, dtype=pl.Decimal(38, 2)),
+                "w": pl.Series("w", wt_i64, dtype=pl.Int64),
+            }
+        ),
+        tmp_path / "surv_rich.json",
+        column_types={
+            "start": "scale",
+            "stop": "scale",
+            "elapsed": "scale",
+            "event": "nominal",
+            "treated": "nominal",
+            "dose": "scale",
+            "w": "scale",
+        },
+        column_formats={
+            "start": {"duration_unit": "h"},
+            "stop": {"duration_unit": "h"},
+            "elapsed": {"duration_unit": "h"},
+            "dose": {"semantic": "unit", "unit_label": "mg"},
+        },
     )
 
     # 1. Cox PH (counting process with Duration start/stop, Boolean event & factor, Decimal covariate)
@@ -327,16 +299,20 @@ def test_cox_parametric_and_recurrent_with_duration_boolean_decimal_int64(tmp_pa
     assert any("(h" in json.dumps(sp) for sp in par_specs)
 
     # 3. Recurrent Events (Duration interval endpoints + unit_label check)
-    ds_rec = _write_arrow(
-        tmp_path / "rec_dur.arrow",
-        [
-            pa.field("t_cum", pa.duration("us"), metadata={b"jasp:measure": b"scale", b"jasp:duration_unit": b"h"}),
-            pa.field("cnt", pa.int64(), metadata={b"jasp:measure": b"scale"}),
-        ],
-        [
-            pa.array([datetime.timedelta(hours=(i + 1) * 24) for i in range(8)], type=pa.duration("us")),
-            pa.array([3, 2, 2, 1, 2, 1, 1, 1], type=pa.int64()),
-        ],
+    ds_rec = jasp.Dataset.from_polars(
+        pl.DataFrame(
+            {
+                "t_cum": pl.Series(
+                    "t_cum",
+                    [datetime.timedelta(hours=(i + 1) * 24) for i in range(8)],
+                    dtype=pl.Duration("us"),
+                ),
+                "cnt": pl.Series("cnt", [3, 2, 2, 1, 2, 1, 1, 1], dtype=pl.Int64),
+            }
+        ),
+        tmp_path / "rec_dur.json",
+        column_types={"t_cum": "scale", "cnt": "scale"},
+        column_formats={"t_cum": {"duration_unit": "h"}},
     )
     res_rec = jt.run(
         MODULE.analyses["RecurrentEventAnalysis"],
@@ -363,20 +339,16 @@ def test_cox_parametric_and_recurrent_with_duration_boolean_decimal_int64(tmp_pa
     assert all("Time (h)" in json.dumps(sp) for sp in rec_specs)
 
     # 4. Numeric time column with `unit_label="months"`
-    ds_unit = _write_arrow(
-        tmp_path / "km_months.arrow",
-        [
-            pa.field(
-                "time_m",
-                pa.float64(),
-                metadata={b"jasp:measure": b"scale", b"jasp:semantic": b"unit", b"jasp:unit_label": b"months"},
-            ),
-            pa.field("ev", pa.bool_(), metadata={b"jasp:measure": b"nominal"}),
-        ],
-        [
-            pa.array([1.0, 2.0, 3.5, 5.0, 7.0, 9.0, 12.0, 15.0], type=pa.float64()),
-            pa.array([True, False, True, True, False, True, True, False], type=pa.bool_()),
-        ],
+    ds_unit = jasp.Dataset.from_polars(
+        pl.DataFrame(
+            {
+                "time_m": pl.Series("time_m", [1.0, 2.0, 3.5, 5.0, 7.0, 9.0, 12.0, 15.0], dtype=pl.Float64),
+                "ev": pl.Series("ev", [True, False, True, True, False, True, True, False], dtype=pl.Boolean),
+            }
+        ),
+        tmp_path / "km_months.json",
+        column_types={"time_m": "scale", "ev": "nominal"},
+        column_formats={"time_m": {"semantic": "unit", "unit_label": "months"}},
     )
     res_unit = jt.run(
         MODULE.analyses["NonParametricSurvivalAnalysis"],
