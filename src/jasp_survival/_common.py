@@ -875,7 +875,11 @@ def flexsurv_ppf(dist: str, p: np.ndarray | float, params: Mapping[str, float]) 
     if dist == "exp":
         q = -np.log1p(-p_arr) / float(params["rate"])
     elif dist == "weibull":
-        q = float(params["scale"]) * ((-np.log1p(-p_arr)) ** (1.0 / float(params["shape"])))
+        shape = float(params["shape"])
+        scale = float(params["scale"])
+        log_q = math.log(max(scale, 1e-300)) + np.log(np.maximum(-np.log1p(-p_arr), 1e-300)) / shape
+        with np.errstate(over="ignore", under="ignore"):
+            q = np.exp(log_q)
     elif dist == "lnorm":
         q = np.exp(float(params["meanlog"]) + float(params["sdlog"]) * stats.norm.ppf(p_arr))
     elif dist == "llogis":

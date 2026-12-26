@@ -1852,7 +1852,7 @@ def _fit_single_parametric(
 
     def _neg_loglik_std(free_vec: np.ndarray) -> float:
         if not np.all(np.isfinite(free_vec)):
-            return 1e15
+            return 1e300
         g = _assemble_gamma(free_vec)
         p_dict = _eval_params_from_gamma(g)
         try:
@@ -1860,11 +1860,11 @@ def _fit_single_parametric(
                 dist, p_dict, censoring_type, t1=t1_opt, t2=t2_opt, event=event
             )
         except Exception:
-            return 1e15
+            return 1e300
         if not np.all(np.isfinite(ll_i)):
-            return 1e15
+            return 1e300
         nll = -float(np.sum(weights * ll_i))
-        return nll if math.isfinite(nll) else 1e15
+        return nll if (math.isfinite(nll) and nll < 1e299) else 1e300
 
     # Exact log-likelihood in original time units: for Gompertz, density scales by 1/time_scale on exact events
     if dist == "gompertz":
@@ -1999,7 +1999,7 @@ def _fit_single_parametric(
     for x0 in start_vectors:
         x0_clipped = np.array([np.clip(v, lo + 1e-4, hi - 1e-4) for v, (lo, hi) in zip(x0, bounds)], dtype=np.float64)
         f_init = _neg_loglik_std(x0_clipped)
-        if not math.isfinite(f_init) or f_init >= 1e14:
+        if not math.isfinite(f_init) or f_init >= 1e299:
             continue
         # Primary L-BFGS-B search
         try:
@@ -2031,7 +2031,7 @@ def _fit_single_parametric(
         except Exception:
             pass
 
-    if best_x is None or not math.isfinite(best_nll) or best_nll >= 1e14:
+    if best_x is None or not math.isfinite(best_nll) or best_nll >= 1e299:
         raise ValueError(f"Optimization failed to find finite likelihood for {spec.display_name}.")
 
     # Final polish with Nelder-Mead + BFGS if needed (crucial for 3- and 4-param gengamma/genf!)
