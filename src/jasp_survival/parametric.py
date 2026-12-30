@@ -20,10 +20,8 @@ Full flexsurv-parity parametric survival modeling supporting:
 
 from __future__ import annotations
 
-import ast
 import itertools
 import math
-import operator as op
 import re
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
@@ -31,7 +29,7 @@ from typing import Any, Mapping, Sequence
 import altair as alt
 import numpy as np
 import polars as pl
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import Field, field_validator
 from scipy import integrate, interpolate, optimize, special, stats
 
 import jasp
@@ -45,11 +43,6 @@ from ._common import (
     DistSpec,
     censored_loglik_per_obs,
     censoring_summary_rows,
-    coerce_ci,
-    coerce_float,
-    coerce_int,
-    coerce_single_str,
-    coerce_str_list,
     col_to_float_array,
     col_to_str_list,
     decode_col,
@@ -69,7 +62,6 @@ from ._common import (
     slug,
     turnbull_fit,
     unconstrained_to_param,
-    unwrap_qml,
 )
 
 # ---------------------------------------------------------------------------
@@ -130,462 +122,290 @@ _GL_WS = 0.5 * _GL_W         # sum = 1.0
 # ---------------------------------------------------------------------------
 
 
-class ParametricSurvivalOptions(BaseModel):
-    model_config = ConfigDict(populate_by_name=True, extra="ignore")
-
+class ParametricSurvivalOptions(jasp.OptionsModel):
     # Censoring & Variables
-    censoring_type: str = Field(default="right", alias="censoringType")
-    censoring_summary: bool = Field(default=False, alias="censoringSummary")
-    time_to_event: str = Field(default="", alias="timeToEvent")
-    event_status: str = Field(default="", alias="eventStatus")
-    event_indicator: str = Field(default="", alias="eventIndicator")
-    interval_start: str = Field(default="", alias="intervalStart")
-    interval_end: str = Field(default="", alias="intervalEnd")
-    covariates: list[str] = Field(default_factory=list, alias="covariates")
-    factors: list[str] = Field(default_factory=list, alias="factors")
-    weights: str = Field(default="", alias="weights")
-    subgroup: list[str] = Field(default_factory=list, alias="subgroup")
+    censoring_type: jasp.QmlStr = "right"
+    censoring_summary: jasp.QmlBool = False
+    time_to_event: jasp.QmlVar = ""
+    event_status: jasp.QmlVar = ""
+    event_indicator: jasp.QmlStr = ""
+    interval_start: jasp.QmlVar = ""
+    interval_end: jasp.QmlVar = ""
+    covariates: jasp.QmlVars = Field(default_factory=list)
+    factors: jasp.QmlVars = Field(default_factory=list)
+    weights: jasp.QmlVar = ""
+    subgroup: jasp.QmlVars = Field(default_factory=list)
 
     # Distribution & Restrictions
-    distribution: str = Field(default="weibull", alias="distribution")
-    restrict_parameters: bool = Field(default=False, alias="restrictParameters")
-    restrict_parameters_values: list[Any] = Field(default_factory=list, alias="restrictParametersValues")
+    distribution: jasp.QmlStr = "weibull"
+    restrict_parameters: jasp.QmlBool = False
+    restrict_parameters_values: list[Any] = Field(default_factory=list)
 
-    selected_parametric_distributions_exponential: bool = Field(default=True, alias="selectedParametricDistributionsExponential")
-    selected_parametric_distributions_gamma: bool = Field(default=True, alias="selectedParametricDistributionsGamma")
-    selected_parametric_distributions_generalized_f: bool = Field(default=True, alias="selectedParametricDistributionsGeneralizedF")
-    selected_parametric_distributions_generalized_f_original: bool = Field(default=False, alias="selectedParametricDistributionsGeneralizedFOriginal")
-    selected_parametric_distributions_generalized_gamma: bool = Field(default=True, alias="selectedParametricDistributionsGeneralizedGamma")
-    selected_parametric_distributions_generalized_gamma_original: bool = Field(default=False, alias="selectedParametricDistributionsGeneralizedGammaOriginal")
-    selected_parametric_distributions_gompertz: bool = Field(default=True, alias="selectedParametricDistributionsGompertz")
-    selected_parametric_distributions_log_logistic: bool = Field(default=True, alias="selectedParametricDistributionsLogLogistic")
-    selected_parametric_distributions_log_normal: bool = Field(default=True, alias="selectedParametricDistributionsLogNormal")
-    selected_parametric_distributions_weibull: bool = Field(default=True, alias="selectedParametricDistributionsWeibull")
+    selected_parametric_distributions_exponential: jasp.QmlBool = True
+    selected_parametric_distributions_gamma: jasp.QmlBool = True
+    selected_parametric_distributions_generalized_f: jasp.QmlBool = True
+    selected_parametric_distributions_generalized_f_original: jasp.QmlBool = False
+    selected_parametric_distributions_generalized_gamma: jasp.QmlBool = True
+    selected_parametric_distributions_generalized_gamma_original: jasp.QmlBool = False
+    selected_parametric_distributions_gompertz: jasp.QmlBool = True
+    selected_parametric_distributions_log_logistic: jasp.QmlBool = True
+    selected_parametric_distributions_log_normal: jasp.QmlBool = True
+    selected_parametric_distributions_weibull: jasp.QmlBool = True
 
     # Models, Advanced Specification & Ancillary Regression
     model_terms: list[Any] = Field(
-        default_factory=lambda: [{"components": [], "name": "model1", "title": "Model 1"}],
-        alias="modelTerms",
+        default_factory=lambda: [{"components": [], "name": "model1", "title": "Model 1"}]
     )
-    model_advanced_specification: bool = Field(default=False, alias="modelAdvancedSpecification")
-    model_advanced_specification_terms: list[Any] = Field(default_factory=list, alias="modelAdvancedSpecificationTerms")
-    model_ancillary_parameter_regression: bool = Field(default=False, alias="modelAncillaryParameterRegression")
+    model_advanced_specification: jasp.QmlBool = False
+    model_advanced_specification_terms: list[Any] = Field(default_factory=list)
+    model_ancillary_parameter_regression: jasp.QmlBool = False
     model_ancillary_parameter1_model_terms: list[Any] = Field(
-        default_factory=lambda: [{"components": [], "name": "ancillary1model1", "title": "Model 1"}],
-        alias="modelAncillaryParameter1ModelTerms",
+        default_factory=lambda: [{"components": [], "name": "ancillary1model1", "title": "Model 1"}]
     )
-    model_ancillary_parameter1_advanced_specification: bool = Field(default=False, alias="modelAncillaryParameter1AdvancedSpecification")
-    model_ancillary_parameter1_advanced_specification_terms: list[Any] = Field(default_factory=list, alias="modelAncillaryParameter1AdvancedSpecificationTerms")
+    model_ancillary_parameter1_advanced_specification: jasp.QmlBool = False
+    model_ancillary_parameter1_advanced_specification_terms: list[Any] = Field(default_factory=list)
     model_ancillary_parameter2_model_terms: list[Any] = Field(
-        default_factory=lambda: [{"components": [], "name": "ancillary2model1", "title": "Model 1"}],
-        alias="modelAncillaryParameter2ModelTerms",
+        default_factory=lambda: [{"components": [], "name": "ancillary2model1", "title": "Model 1"}]
     )
-    model_ancillary_parameter2_advanced_specification: bool = Field(default=False, alias="modelAncillaryParameter2AdvancedSpecification")
-    model_ancillary_parameter2_advanced_specification_terms: list[Any] = Field(default_factory=list, alias="modelAncillaryParameter2AdvancedSpecificationTerms")
+    model_ancillary_parameter2_advanced_specification: jasp.QmlBool = False
+    model_ancillary_parameter2_advanced_specification_terms: list[Any] = Field(default_factory=list)
     model_ancillary_parameter3_model_terms: list[Any] = Field(
-        default_factory=lambda: [{"components": [], "name": "ancillary3model1", "title": "Model 1"}],
-        alias="modelAncillaryParameter3ModelTerms",
+        default_factory=lambda: [{"components": [], "name": "ancillary3model1", "title": "Model 1"}]
     )
-    model_ancillary_parameter3_advanced_specification: bool = Field(default=False, alias="modelAncillaryParameter3AdvancedSpecification")
-    model_ancillary_parameter3_advanced_specification_terms: list[Any] = Field(default_factory=list, alias="modelAncillaryParameter3AdvancedSpecificationTerms")
-    interpret_model: str = Field(default="all", alias="interpretModel")
+    model_ancillary_parameter3_advanced_specification: jasp.QmlBool = False
+    model_ancillary_parameter3_advanced_specification_terms: list[Any] = Field(default_factory=list)
+    interpret_model: jasp.QmlStr = "all"
 
     # Statistics
-    model_summary: bool = Field(default=True, alias="modelSummary")
-    model_summary_rank_models: bool = Field(default=False, alias="modelSummaryRankModels")
-    model_summary_rank_models_by: str = Field(default="aic", alias="modelSummaryRankModelsBy")
-    model_summary_aic_weights: bool = Field(default=False, alias="modelSummaryAicWeights")
-    model_summary_bic_weights: bool = Field(default=False, alias="modelSummaryBicWeights")
-    coefficients: bool = Field(default=True, alias="coefficients")
-    coefficients_confidence_intervals: bool = Field(default=True, alias="coefficientsConfidenceIntervals")
-    coefficients_confidence_intervals_level: float = Field(default=0.95, alias="coefficientsConfidenceIntervalsLevel")
-    coefficients_covariance_matrix: bool = Field(default=False, alias="coefficientsCovarianceMatrix")
-    fitted_model_equation: bool = Field(default=False, alias="fittedModelEquation")
-    fitted_model_equation_decimals: int = Field(default=3, alias="fittedModelEquationDecimals")
-    sequential_model_comparison: bool = Field(default=False, alias="sequentialModelComparison")
+    model_summary: jasp.QmlBool = True
+    model_summary_rank_models: jasp.QmlBool = False
+    model_summary_rank_models_by: jasp.QmlStr = "aic"
+    model_summary_aic_weights: jasp.QmlBool = False
+    model_summary_bic_weights: jasp.QmlBool = False
+    coefficients: jasp.QmlBool = True
+    coefficients_confidence_intervals: jasp.QmlBool = True
+    coefficients_confidence_intervals_level: jasp.QmlCI = 0.95
+    coefficients_covariance_matrix: jasp.QmlBool = False
+    fitted_model_equation: jasp.QmlBool = False
+    fitted_model_equation_decimals: jasp.QmlInt = 3
+    sequential_model_comparison: jasp.QmlBool = False
 
     # Predictions: Outcomes & Input Source
-    predictions_outcome_survival_time: bool = Field(default=False, alias="predictionsOutcomeSurvivalTime")
-    predictions_outcome_time_ratio: bool = Field(default=False, alias="predictionsOutcomeTimeRatio")
-    predictions_outcome_relative_survival_time: bool = Field(default=False, alias="predictionsOutcomeRelativeSurvivalTime")
-    predictions_outcome_survival_probability: bool = Field(default=False, alias="predictionsOutcomeSurvivalProbability")
-    predictions_outcome_failure_probability: bool = Field(default=False, alias="predictionsOutcomeFailureProbability")
-    predictions_outcome_hazard: bool = Field(default=False, alias="predictionsOutcomeHazard")
-    predictions_outcome_cumulative_hazard: bool = Field(default=False, alias="predictionsOutcomeCumulativeHazard")
-    predictions_outcome_restricted_mean_survival_time: bool = Field(default=False, alias="predictionsOutcomeRestrictedMeanSurvivalTime")
-    predictions_predict_for: str = Field(default="variables", alias="predictionsPredictFor")
-    predictions_csv_file: str = Field(default="", alias="predictionsCsvFile")  # Legacy option; NEVER read from disk
-    predictions_conditional_time: float = Field(default=0.0, alias="predictionsConditionalTime")
+    predictions_outcome_survival_time: jasp.QmlBool = False
+    predictions_outcome_time_ratio: jasp.QmlBool = False
+    predictions_outcome_relative_survival_time: jasp.QmlBool = False
+    predictions_outcome_survival_probability: jasp.QmlBool = False
+    predictions_outcome_failure_probability: jasp.QmlBool = False
+    predictions_outcome_hazard: jasp.QmlBool = False
+    predictions_outcome_cumulative_hazard: jasp.QmlBool = False
+    predictions_outcome_restricted_mean_survival_time: jasp.QmlBool = False
+    predictions_predict_for: jasp.QmlStr = "variables"
+    predictions_csv_file: jasp.QmlStr = ""  # Legacy option; NEVER read from disk
+    predictions_conditional_time: jasp.QmlFloat = 0.0
 
     # Predictions: Lifetime & Time Grids
-    predictions_lifetime_mean: bool = Field(default=False, alias="predictionsLifetimeMean")
-    predictions_lifetime_median: bool = Field(default=False, alias="predictionsLifetimeMedian")
-    predictions_lifetime_percentiles: bool = Field(default=True, alias="predictionsLifetimePercentiles")
-    predictions_lifetime_percentiles_grid: str = Field(default="quantiles", alias="predictionsLifetimePercentilesGrid")
-    predictions_lifetime_percentiles_intervals: int = Field(default=10, alias="predictionsLifetimePercentilesIntervals")
-    predictions_lifetime_percentiles_from: str = Field(default="", alias="predictionsLifetimePercentilesFrom")
-    predictions_lifetime_percentiles_step: str = Field(default="", alias="predictionsLifetimePercentilesStep")
-    predictions_lifetime_percentiles_to: str = Field(default="", alias="predictionsLifetimePercentilesTo")
-    predictions_lifetime_percentiles_values: str = Field(default="25, 50, 75", alias="predictionsLifetimePercentilesValues")
+    predictions_lifetime_mean: jasp.QmlBool = False
+    predictions_lifetime_median: jasp.QmlBool = False
+    predictions_lifetime_percentiles: jasp.QmlBool = True
+    predictions_lifetime_percentiles_grid: jasp.QmlStr = "quantiles"
+    predictions_lifetime_percentiles_intervals: jasp.QmlInt = 10
+    predictions_lifetime_percentiles_from: jasp.QmlStr = ""
+    predictions_lifetime_percentiles_step: jasp.QmlStr = ""
+    predictions_lifetime_percentiles_to: jasp.QmlStr = ""
+    predictions_lifetime_percentiles_values: jasp.QmlStr = "25, 50, 75"
 
-    predictions_time_grid: str = Field(default="quantiles", alias="predictionsTimeGrid")
-    predictions_time_intervals: int = Field(default=10, alias="predictionsTimeIntervals")
-    predictions_time_from: str = Field(default="", alias="predictionsTimeFrom")
-    predictions_time_step: str = Field(default="", alias="predictionsTimeStep")
-    predictions_time_to: str = Field(default="", alias="predictionsTimeTo")
-    predictions_time_percentages: str = Field(default="25, 50, 75", alias="predictionsTimePercentages")
-    predictions_time_values: Any = Field(default="", alias="predictionsTimeValues")
+    predictions_time_grid: jasp.QmlStr = "quantiles"
+    predictions_time_intervals: jasp.QmlInt = 10
+    predictions_time_from: jasp.QmlStr = ""
+    predictions_time_step: jasp.QmlStr = ""
+    predictions_time_to: jasp.QmlStr = ""
+    predictions_time_percentages: jasp.QmlStr = "25, 50, 75"
+    predictions_time_values: Any = ""
 
     # Predictions: Output, Roles, Manual Input & Conditioning
-    predictions_output_plot: bool = Field(default=True, alias="predictionsOutputPlot")
-    predictions_output_plot_type: str = Field(default="standard", alias="predictionsOutputPlotType")
-    predictions_output_table: bool = Field(default=False, alias="predictionsOutputTable")
-    predictions_output_table_format: str = Field(default="wide", alias="predictionsOutputTableFormat")
-    predictions_output_export_predictions_to_dataset: bool = Field(default=False, alias="predictionsOutputExportPredictionsToDataset")
-    predictions_output_export_predictions_to_dataset_column_prefix: str = Field(default="Predicted", alias="predictionsOutputExportPredictionsToDatasetColumnPrefix")
+    predictions_output_plot: jasp.QmlBool = True
+    predictions_output_plot_type: jasp.QmlStr = "standard"
+    predictions_output_table: jasp.QmlBool = False
+    predictions_output_table_format: jasp.QmlStr = "wide"
+    predictions_output_export_predictions_to_dataset: jasp.QmlBool = False
+    predictions_output_export_predictions_to_dataset_column_prefix: jasp.QmlStr = "Predicted"
 
-    predictions_lifetime_time_id: str = Field(default="Lifetime / Time", alias="predictionsLifetimeTimeId")
-    predictions_roles_automatic: bool = Field(default=True, alias="predictionsRolesAutomatic")
-    predictions_x_axis_variables: list[str] = Field(default_factory=list, alias="predictionsXAxisVariables")
-    predictions_separate_lines: list[str] = Field(default_factory=list, alias="predictionsSeparateLines")
-    predictions_separate_plots: list[str] = Field(default_factory=list, alias="predictionsSeparatePlots")
-    predictions_contour_x_axis: str = Field(default="", alias="predictionsContourXAxis")
-    predictions_contour_y_axis: str = Field(default="", alias="predictionsContourYAxis")
-    predictions_contour_separate_lines: list[str] = Field(default_factory=list, alias="predictionsContourSeparateLines")
-    predictions_contour_separate_plots: list[str] = Field(default_factory=list, alias="predictionsContourSeparatePlots")
-    predictions_manual_input: list[Any] = Field(default_factory=list, alias="predictionsManualInput")
+    predictions_lifetime_time_id: jasp.QmlStr = "Lifetime / Time"
+    predictions_roles_automatic: jasp.QmlBool = True
+    predictions_x_axis_variables: jasp.QmlVars = Field(default_factory=list)
+    predictions_separate_lines: jasp.QmlVars = Field(default_factory=list)
+    predictions_separate_plots: jasp.QmlVars = Field(default_factory=list)
+    predictions_contour_x_axis: jasp.QmlVar = ""
+    predictions_contour_y_axis: jasp.QmlVar = ""
+    predictions_contour_separate_lines: jasp.QmlVars = Field(default_factory=list)
+    predictions_contour_separate_plots: jasp.QmlVars = Field(default_factory=list)
+    predictions_manual_input: list[Any] = Field(default_factory=list)
 
-    predictions_unassigned_reference_values: str = Field(default="average", alias="predictionsUnassignedReferenceValues")
-    predictions_unassigned_reference_values_custom_values: list[Any] = Field(default_factory=list, alias="predictionsUnassignedReferenceValuesCustomValues")
-    predictions_assigned_covariate_values: str = Field(default="quantiles", alias="predictionsAssignedCovariateValues")
-    predictions_assigned_covariate_values_quantiles: int = Field(default=3, alias="predictionsAssignedCovariateValuesQuantiles")
-    predictions_assigned_covariate_values_group_unique_levels: bool = Field(default=True, alias="predictionsAssignedCovariateValuesGroupUniqueLevels")
-    predictions_assigned_covariate_values_group_unique_levels_limit: int = Field(default=5, alias="predictionsAssignedCovariateValuesGroupUniqueLevelsLimit")
-    predictions_assigned_covariate_values_custom_values: list[Any] = Field(default_factory=list, alias="predictionsAssignedCovariateValuesCustomValues")
+    predictions_unassigned_reference_values: jasp.QmlStr = "average"
+    predictions_unassigned_reference_values_custom_values: list[Any] = Field(default_factory=list)
+    predictions_assigned_covariate_values: jasp.QmlStr = "quantiles"
+    predictions_assigned_covariate_values_quantiles: jasp.QmlInt = 3
+    predictions_assigned_covariate_values_group_unique_levels: jasp.QmlBool = True
+    predictions_assigned_covariate_values_group_unique_levels_limit: jasp.QmlInt = 5
+    predictions_assigned_covariate_values_custom_values: list[Any] = Field(default_factory=list)
 
     # Predictions: Scales, Contours & Heatmaps
-    predictions_survival_time_y_axis_scale: str = Field(default="none", alias="predictionsSurvivalTimeYAxisScale")
-    predictions_probability_y_axis_scale: str = Field(default="none", alias="predictionsProbabilityYAxisScale")
-    predictions_x_axis_transformation: str = Field(default="none", alias="predictionsXAxisTransformation")
-    predictions_covariate_x_axis_settings: list[Any] = Field(default_factory=list, alias="predictionsCovariateXAxisSettings")
-    predictions_covariate_x_axis_settings_x_axis_transformation: str = Field(default="none", alias="predictionsCovariateXAxisSettingsXAxisTransformation")
-    predictions_covariate_x_axis_settings_x_axis_from: str = Field(default="", alias="predictionsCovariateXAxisSettingsXAxisFrom")
-    predictions_covariate_x_axis_settings_x_axis_to: str = Field(default="", alias="predictionsCovariateXAxisSettingsXAxisTo")
-    predictions_covariate_x_axis_settings_y_axis_transformation: str = Field(default="none", alias="predictionsCovariateXAxisSettingsYAxisTransformation")
-    predictions_covariate_x_axis_settings_y_axis_from: str = Field(default="", alias="predictionsCovariateXAxisSettingsYAxisFrom")
-    predictions_covariate_x_axis_settings_y_axis_to: str = Field(default="", alias="predictionsCovariateXAxisSettingsYAxisTo")
+    predictions_survival_time_y_axis_scale: jasp.QmlStr = "none"
+    predictions_probability_y_axis_scale: jasp.QmlStr = "none"
+    predictions_x_axis_transformation: jasp.QmlStr = "none"
+    predictions_covariate_x_axis_settings: list[Any] = Field(default_factory=list)
+    predictions_covariate_x_axis_settings_x_axis_transformation: jasp.QmlStr = "none"
+    predictions_covariate_x_axis_settings_x_axis_from: jasp.QmlStr = ""
+    predictions_covariate_x_axis_settings_x_axis_to: jasp.QmlStr = ""
+    predictions_covariate_x_axis_settings_y_axis_transformation: jasp.QmlStr = "none"
+    predictions_covariate_x_axis_settings_y_axis_from: jasp.QmlStr = ""
+    predictions_covariate_x_axis_settings_y_axis_to: jasp.QmlStr = ""
 
-    predictions_contours_levels: str = Field(default="number", alias="predictionsContoursLevels")
-    predictions_contours_levels_number: int = Field(default=5, alias="predictionsContoursLevelsNumber")
-    predictions_contours_common_across_figures: bool = Field(default=False, alias="predictionsContoursCommonAcrossFigures")
-    predictions_contours_levels_survival_time: str = Field(default="", alias="predictionsContoursLevelsSurvivalTime")
-    predictions_contours_levels_relative_survival_time: str = Field(default="", alias="predictionsContoursLevelsRelativeSurvivalTime")
-    predictions_contours_levels_survival_probability: str = Field(default="", alias="predictionsContoursLevelsSurvivalProbability")
-    predictions_contours_levels_failure_probability: str = Field(default="", alias="predictionsContoursLevelsFailureProbability")
-    predictions_contours_levels_hazard: str = Field(default="", alias="predictionsContoursLevelsHazard")
-    predictions_contours_levels_cumulative_hazard: str = Field(default="", alias="predictionsContoursLevelsCumulativeHazard")
-    predictions_contours_levels_restricted_mean_survival_time: str = Field(default="", alias="predictionsContoursLevelsRestrictedMeanSurvivalTime")
+    predictions_contours_levels: jasp.QmlStr = "number"
+    predictions_contours_levels_number: jasp.QmlInt = 5
+    predictions_contours_common_across_figures: jasp.QmlBool = False
+    predictions_contours_levels_survival_time: jasp.QmlStr = ""
+    predictions_contours_levels_relative_survival_time: jasp.QmlStr = ""
+    predictions_contours_levels_survival_probability: jasp.QmlStr = ""
+    predictions_contours_levels_failure_probability: jasp.QmlStr = ""
+    predictions_contours_levels_hazard: jasp.QmlStr = ""
+    predictions_contours_levels_cumulative_hazard: jasp.QmlStr = ""
+    predictions_contours_levels_restricted_mean_survival_time: jasp.QmlStr = ""
 
-    predictions_heatmap_scale_survival_time_transformation: str = Field(default="none", alias="predictionsHeatmapScaleSurvivalTimeTransformation")
-    predictions_heatmap_scale_survival_time_from: str = Field(default="", alias="predictionsHeatmapScaleSurvivalTimeFrom")
-    predictions_heatmap_scale_survival_time_to: str = Field(default="", alias="predictionsHeatmapScaleSurvivalTimeTo")
-    predictions_heatmap_scale_relative_survival_time_transformation: str = Field(default="none", alias="predictionsHeatmapScaleRelativeSurvivalTimeTransformation")
-    predictions_heatmap_scale_relative_survival_time_from: str = Field(default="", alias="predictionsHeatmapScaleRelativeSurvivalTimeFrom")
-    predictions_heatmap_scale_relative_survival_time_to: str = Field(default="", alias="predictionsHeatmapScaleRelativeSurvivalTimeTo")
-    predictions_heatmap_scale_survival_probability_transformation: str = Field(default="none", alias="predictionsHeatmapScaleSurvivalProbabilityTransformation")
-    predictions_heatmap_scale_survival_probability_from: str = Field(default="", alias="predictionsHeatmapScaleSurvivalProbabilityFrom")
-    predictions_heatmap_scale_survival_probability_to: str = Field(default="", alias="predictionsHeatmapScaleSurvivalProbabilityTo")
-    predictions_heatmap_scale_failure_probability_transformation: str = Field(default="none", alias="predictionsHeatmapScaleFailureProbabilityTransformation")
-    predictions_heatmap_scale_failure_probability_from: str = Field(default="", alias="predictionsHeatmapScaleFailureProbabilityFrom")
-    predictions_heatmap_scale_failure_probability_to: str = Field(default="", alias="predictionsHeatmapScaleFailureProbabilityTo")
-    predictions_heatmap_scale_hazard_transformation: str = Field(default="none", alias="predictionsHeatmapScaleHazardTransformation")
-    predictions_heatmap_scale_hazard_from: str = Field(default="", alias="predictionsHeatmapScaleHazardFrom")
-    predictions_heatmap_scale_hazard_to: str = Field(default="", alias="predictionsHeatmapScaleHazardTo")
-    predictions_heatmap_scale_cumulative_hazard_transformation: str = Field(default="none", alias="predictionsHeatmapScaleCumulativeHazardTransformation")
-    predictions_heatmap_scale_cumulative_hazard_from: str = Field(default="", alias="predictionsHeatmapScaleCumulativeHazardFrom")
-    predictions_heatmap_scale_cumulative_hazard_to: str = Field(default="", alias="predictionsHeatmapScaleCumulativeHazardTo")
-    predictions_heatmap_scale_restricted_mean_survival_time_transformation: str = Field(default="none", alias="predictionsHeatmapScaleRestrictedMeanSurvivalTimeTransformation")
-    predictions_heatmap_scale_restricted_mean_survival_time_from: str = Field(default="", alias="predictionsHeatmapScaleRestrictedMeanSurvivalTimeFrom")
-    predictions_heatmap_scale_restricted_mean_survival_time_to: str = Field(default="", alias="predictionsHeatmapScaleRestrictedMeanSurvivalTimeTo")
+    predictions_heatmap_scale_survival_time_transformation: jasp.QmlStr = "none"
+    predictions_heatmap_scale_survival_time_from: jasp.QmlStr = ""
+    predictions_heatmap_scale_survival_time_to: jasp.QmlStr = ""
+    predictions_heatmap_scale_relative_survival_time_transformation: jasp.QmlStr = "none"
+    predictions_heatmap_scale_relative_survival_time_from: jasp.QmlStr = ""
+    predictions_heatmap_scale_relative_survival_time_to: jasp.QmlStr = ""
+    predictions_heatmap_scale_survival_probability_transformation: jasp.QmlStr = "none"
+    predictions_heatmap_scale_survival_probability_from: jasp.QmlStr = ""
+    predictions_heatmap_scale_survival_probability_to: jasp.QmlStr = ""
+    predictions_heatmap_scale_failure_probability_transformation: jasp.QmlStr = "none"
+    predictions_heatmap_scale_failure_probability_from: jasp.QmlStr = ""
+    predictions_heatmap_scale_failure_probability_to: jasp.QmlStr = ""
+    predictions_heatmap_scale_hazard_transformation: jasp.QmlStr = "none"
+    predictions_heatmap_scale_hazard_from: jasp.QmlStr = ""
+    predictions_heatmap_scale_hazard_to: jasp.QmlStr = ""
+    predictions_heatmap_scale_cumulative_hazard_transformation: jasp.QmlStr = "none"
+    predictions_heatmap_scale_cumulative_hazard_from: jasp.QmlStr = ""
+    predictions_heatmap_scale_cumulative_hazard_to: jasp.QmlStr = ""
+    predictions_heatmap_scale_restricted_mean_survival_time_transformation: jasp.QmlStr = "none"
+    predictions_heatmap_scale_restricted_mean_survival_time_from: jasp.QmlStr = ""
+    predictions_heatmap_scale_restricted_mean_survival_time_to: jasp.QmlStr = ""
 
-    predictions_predictor_values_in_table: int = Field(default=10, alias="predictionsPredictorValuesInTable")
-    predictions_display_confidence_intervals: bool = Field(default=True, alias="predictionsDisplayConfidenceIntervals")
-    predictions_display_confidence_intervals_level: float = Field(default=0.95, alias="predictionsDisplayConfidenceIntervalsLevel")
-    predictions_display_prediction_interval: bool = Field(default=False, alias="predictionsDisplayPredictionInterval")
-    predictions_display_prediction_interval_level: float = Field(default=0.95, alias="predictionsDisplayPredictionIntervalLevel")
-    predictions_display_combine_predictor_plots: bool = Field(default=False, alias="predictionsDisplayCombinePredictorPlots")
-    predictions_display_connect_x_axis_levels: bool = Field(default=True, alias="predictionsDisplayConnectXAxisLevels")
-    predictions_display_observed_data: bool = Field(default=False, alias="predictionsDisplayObservedData")
-    predictions_display_kaplan_meier: bool = Field(default=False, alias="predictionsDisplayKaplanMeier")
-    predictions_display_censoring_events: bool = Field(default=False, alias="predictionsDisplayCensoringEvents")
-    predictions_merge_series_across_distributions: bool = Field(default=False, alias="predictionsMergeSeriesAcrossDistributions")
-    predictions_merge_series_across_subgroups: bool = Field(default=False, alias="predictionsMergeSeriesAcrossSubgroups")
-    predictions_merge_series_across_components: bool = Field(default=False, alias="predictionsMergeSeriesAcrossComponents")
-    predictions_merge_tables_across_measures: bool = Field(default=False, alias="predictionsMergeTablesAcrossMeasures")
-    predictions_round_time_table_values: bool = Field(default=True, alias="predictionsRoundTimeTableValues")
+    predictions_predictor_values_in_table: jasp.QmlInt = 10
+    predictions_display_confidence_intervals: jasp.QmlBool = True
+    predictions_display_confidence_intervals_level: jasp.QmlCI = 0.95
+    predictions_display_prediction_interval: jasp.QmlBool = False
+    predictions_display_prediction_interval_level: jasp.QmlCI = 0.95
+    predictions_display_combine_predictor_plots: jasp.QmlBool = False
+    predictions_display_connect_x_axis_levels: jasp.QmlBool = True
+    predictions_display_observed_data: jasp.QmlBool = False
+    predictions_display_kaplan_meier: jasp.QmlBool = False
+    predictions_display_censoring_events: jasp.QmlBool = False
+    predictions_merge_series_across_distributions: jasp.QmlBool = False
+    predictions_merge_series_across_subgroups: jasp.QmlBool = False
+    predictions_merge_series_across_components: jasp.QmlBool = False
+    predictions_merge_tables_across_measures: jasp.QmlBool = False
+    predictions_round_time_table_values: jasp.QmlBool = True
 
     # Plot Appearance
-    plot_legend: str = Field(default="right", alias="plotLegend")
-    plot_theme: str = Field(default="jasp", alias="plotTheme")
-    color_palette: str = Field(default="colorblind", alias="colorPalette")
-    plot_width: int = Field(default=480, alias="plotWidth")
-    plot_height: int = Field(default=320, alias="plotHeight")
+    plot_legend: jasp.QmlStr = "right"
+    plot_theme: jasp.QmlStr = "jasp"
+    color_palette: jasp.QmlStr = "colorblind"
+    plot_width: jasp.QmlInt = 480
+    plot_height: jasp.QmlInt = 320
 
     # Diagnostics: Residuals, Density, Probability Plot
-    residual_plot_residual_vs_time: bool = Field(default=False, alias="residualPlotResidualVsTime")
-    residual_plot_residual_vs_predictors: bool = Field(default=False, alias="residualPlotResidualVsPredictors")
-    residual_plot_residual_vs_predicted: bool = Field(default=False, alias="residualPlotResidualVsPredicted")
-    residual_plot_residual_histogram: bool = Field(default=False, alias="residualPlotResidualHistogram")
-    residual_plot_residual_type: str = Field(default="response", alias="residualPlotResidualType")
+    residual_plot_residual_vs_time: jasp.QmlBool = False
+    residual_plot_residual_vs_predictors: jasp.QmlBool = False
+    residual_plot_residual_vs_predicted: jasp.QmlBool = False
+    residual_plot_residual_histogram: jasp.QmlBool = False
+    residual_plot_residual_type: jasp.QmlStr = "response"
 
-    density_plot: bool = Field(default=False, alias="densityPlot")
-    density_plot_observed_data: bool = Field(default=True, alias="densityPlotObservedData")
-    density_plot_observed_data_bin_width_type: str = Field(default="fd", alias="densityPlotObservedDataBinWidthType")
-    density_plot_observed_data_number_of_bins: int = Field(default=30, alias="densityPlotObservedDataNumberOfBins")
-    density_plot_merge_plots_across_distributions: bool = Field(default=False, alias="densityPlotMergePlotsAcrossDistributions")
-    density_plot_confidence_intervals: bool = Field(default=False, alias="densityPlotConfidenceIntervals")
-    density_plot_confidence_intervals_level: float = Field(default=0.95, alias="densityPlotConfidenceIntervalsLevel")
-    density_plot_x_axis_transformation: str = Field(default="log", alias="densityPlotXAxisTransformation")
-    density_plot_stratify_by: bool = Field(default=True, alias="densityPlotStratifyBy")
-    density_plot_stratify_by_variables: list[Any] = Field(default_factory=list, alias="densityPlotStratifyByVariables")
-    density_plot_stratify_by_quantiles: int = Field(default=3, alias="densityPlotStratifyByQuantiles")
-    density_plot_stratify_by_group_unique_levels: bool = Field(default=True, alias="densityPlotStratifyByGroupUniqueLevels")
-    density_plot_stratify_by_group_unique_levels_limit: int = Field(default=5, alias="densityPlotStratifyByGroupUniqueLevelsLimit")
+    density_plot: jasp.QmlBool = False
+    density_plot_observed_data: jasp.QmlBool = True
+    density_plot_observed_data_bin_width_type: jasp.QmlStr = "fd"
+    density_plot_observed_data_number_of_bins: jasp.QmlInt = 30
+    density_plot_merge_plots_across_distributions: jasp.QmlBool = False
+    density_plot_confidence_intervals: jasp.QmlBool = False
+    density_plot_confidence_intervals_level: jasp.QmlCI = 0.95
+    density_plot_x_axis_transformation: jasp.QmlStr = "log"
+    density_plot_stratify_by: jasp.QmlBool = True
+    density_plot_stratify_by_variables: list[Any] = Field(default_factory=list)
+    density_plot_stratify_by_quantiles: jasp.QmlInt = 3
+    density_plot_stratify_by_group_unique_levels: jasp.QmlBool = True
+    density_plot_stratify_by_group_unique_levels_limit: jasp.QmlInt = 5
 
-    probability_plot: bool = Field(default=False, alias="probabilityPlot")
-    probability_plot_canvas: str = Field(default="weibull", alias="probabilityPlotCanvas")
-    probability_plot_stratify_by: bool = Field(default=True, alias="probabilityPlotStratifyBy")
-    probability_plot_stratify_by_variables: list[Any] = Field(default_factory=list, alias="probabilityPlotStratifyByVariables")
-    probability_plot_stratify_by_quantiles: int = Field(default=3, alias="probabilityPlotStratifyByQuantiles")
-    probability_plot_stratify_by_group_unique_levels: bool = Field(default=True, alias="probabilityPlotStratifyByGroupUniqueLevels")
-    probability_plot_stratify_by_group_unique_levels_limit: int = Field(default=5, alias="probabilityPlotStratifyByGroupUniqueLevelsLimit")
-    probability_plot_empirical_points: bool = Field(default=True, alias="probabilityPlotEmpiricalPoints")
-    probability_plot_empirical_points_coordinates: bool = Field(default=False, alias="probabilityPlotEmpiricalPointsCoordinates")
-    probability_plot_fitted_curve: bool = Field(default=True, alias="probabilityPlotFittedCurve")
-    probability_plot_censoring_events: bool = Field(default=False, alias="probabilityPlotCensoringEvents")
-    probability_plot_merge_plots_across_distributions: bool = Field(default=False, alias="probabilityPlotMergePlotsAcrossDistributions")
-    probability_plot_merge_plots_across_strata: bool = Field(default=True, alias="probabilityPlotMergePlotsAcrossStrata")
-    probability_plot_merge_plots_across_subgroups: bool = Field(default=False, alias="probabilityPlotMergePlotsAcrossSubgroups")
-    probability_plot_confidence_intervals: bool = Field(default=True, alias="probabilityPlotConfidenceIntervals")
-    probability_plot_confidence_intervals_level: float = Field(default=0.90, alias="probabilityPlotConfidenceIntervalsLevel")
-    probability_plot_grid: bool = Field(default=True, alias="probabilityPlotGrid")
-    probability_plot_plotting_position: str = Field(default="median", alias="probabilityPlotPlottingPosition")
-    probability_plot_rank_adjustment: str = Field(default="johnson", alias="probabilityPlotRankAdjustment")
-    probability_plot_ties: str = Field(default="none", alias="probabilityPlotTies")
-    probability_plot_legend: str = Field(default="right", alias="probabilityPlotLegend")
-    probability_plot_color_palette: str = Field(default="colorblind", alias="probabilityPlotColorPalette")
-    probability_plot_theme: str = Field(default="jasp", alias="probabilityPlotTheme")
+    probability_plot: jasp.QmlBool = False
+    probability_plot_canvas: jasp.QmlStr = "weibull"
+    probability_plot_stratify_by: jasp.QmlBool = True
+    probability_plot_stratify_by_variables: list[Any] = Field(default_factory=list)
+    probability_plot_stratify_by_quantiles: jasp.QmlInt = 3
+    probability_plot_stratify_by_group_unique_levels: jasp.QmlBool = True
+    probability_plot_stratify_by_group_unique_levels_limit: jasp.QmlInt = 5
+    probability_plot_empirical_points: jasp.QmlBool = True
+    probability_plot_empirical_points_coordinates: jasp.QmlBool = False
+    probability_plot_fitted_curve: jasp.QmlBool = True
+    probability_plot_censoring_events: jasp.QmlBool = False
+    probability_plot_merge_plots_across_distributions: jasp.QmlBool = False
+    probability_plot_merge_plots_across_strata: jasp.QmlBool = True
+    probability_plot_merge_plots_across_subgroups: jasp.QmlBool = False
+    probability_plot_confidence_intervals: jasp.QmlBool = True
+    probability_plot_confidence_intervals_level: jasp.QmlCI = 0.90
+    probability_plot_grid: jasp.QmlBool = True
+    probability_plot_plotting_position: jasp.QmlStr = "median"
+    probability_plot_rank_adjustment: jasp.QmlStr = "johnson"
+    probability_plot_ties: jasp.QmlStr = "none"
+    probability_plot_legend: jasp.QmlStr = "right"
+    probability_plot_color_palette: jasp.QmlStr = "colorblind"
+    probability_plot_theme: jasp.QmlStr = "jasp"
 
     # Export (SurvivalExport.qml)
-    export_column_prefix: str = Field(default="", alias="exportColumnPrefix")
-    export_residuals_response: bool = Field(default=False, alias="exportResidualsResponse")
-    export_residuals_cox_snell: bool = Field(default=False, alias="exportResidualsCoxSnell")
-    export_residuals_martingale: bool = Field(default=False, alias="exportResidualsMartingale")
-    export_residuals_deviance: bool = Field(default=False, alias="exportResidualsDeviance")
-    export_fitted_values_mean_survival_time: bool = Field(default=False, alias="exportFittedValuesMeanSurvivalTime")
-    export_fitted_values_median_survival_time: bool = Field(default=False, alias="exportFittedValuesMedianSurvivalTime")
-    export_fitted_values_relative_risk: bool = Field(default=False, alias="exportFittedValuesRelativeRisk")
-    export_fitted_values_linear_predictor: bool = Field(default=False, alias="exportFittedValuesLinearPredictor")
-    export_mixture_classification_component_index: bool = Field(default=False, alias="exportMixtureClassificationComponentIndex")
-    export_mixture_classification_component_probabilities: bool = Field(default=False, alias="exportMixtureClassificationComponentProbabilities")
+    export_column_prefix: jasp.QmlStr = ""
+    export_residuals_response: jasp.QmlBool = False
+    export_residuals_cox_snell: jasp.QmlBool = False
+    export_residuals_martingale: jasp.QmlBool = False
+    export_residuals_deviance: jasp.QmlBool = False
+    export_fitted_values_mean_survival_time: jasp.QmlBool = False
+    export_fitted_values_median_survival_time: jasp.QmlBool = False
+    export_fitted_values_relative_risk: jasp.QmlBool = False
+    export_fitted_values_linear_predictor: jasp.QmlBool = False
+    export_mixture_classification_component_index: jasp.QmlBool = False
+    export_mixture_classification_component_probabilities: jasp.QmlBool = False
 
     # Output Formatting & Simulation
-    output_formatting_always_display_model_information: bool = Field(default=False, alias="outputFormattingAlwaysDisplayModelInformation")
-    output_formatting_compare_models_across_distributions: bool = Field(default=True, alias="outputFormattingCompareModelsAcrossDistributions")
-    output_formatting_include_full_dataset_in_subgroup_analysis: bool = Field(default=False, alias="outputFormattingIncludeFullDatasetInSubgroupAnalysis")
-    confidence_interval_bounds: str = Field(default="twoSided", alias="confidenceIntervalBounds")
-    confidence_interval_simulation_draws: int = Field(default=10000, alias="confidenceIntervalSimulationDraws")
-    set_seed: bool = Field(default=False, alias="setSeed")
-    seed: int = Field(default=1, alias="seed")
+    output_formatting_always_display_model_information: jasp.QmlBool = False
+    output_formatting_compare_models_across_distributions: jasp.QmlBool = True
+    output_formatting_include_full_dataset_in_subgroup_analysis: jasp.QmlBool = False
+    confidence_interval_bounds: jasp.QmlStr = "twoSided"
+    confidence_interval_simulation_draws: jasp.QmlInt = 10000
+    set_seed: jasp.QmlBool = False
+    seed: jasp.QmlInt = 1
 
-    @field_validator(
-        "time_to_event",
-        "event_status",
-        "event_indicator",
-        "interval_start",
-        "interval_end",
-        "weights",
-        "predictions_contour_x_axis",
-        "predictions_contour_y_axis",
-        mode="before",
-    )
+    @field_validator("predictions_conditional_time", mode="after")
     @classmethod
-    def _coerce_single(cls, v: Any) -> str:
-        return coerce_single_str(v)
-
-    @field_validator(
-        "covariates",
-        "factors",
-        "subgroup",
-        "predictions_x_axis_variables",
-        "predictions_separate_lines",
-        "predictions_separate_plots",
-        "predictions_contour_separate_lines",
-        "predictions_contour_separate_plots",
-        mode="before",
-    )
-    @classmethod
-    def _coerce_list(cls, v: Any) -> list[str]:
-        return coerce_str_list(v)
-
-    @field_validator(
-        "coefficients_confidence_intervals_level",
-        "predictions_display_confidence_intervals_level",
-        "predictions_display_prediction_interval_level",
-        "density_plot_confidence_intervals_level",
-        "probability_plot_confidence_intervals_level",
-        mode="before",
-    )
-    @classmethod
-    def _coerce_ci_level(cls, v: Any) -> float:
-        return coerce_ci(v, 0.95)
-
-    @field_validator(
-        "fitted_model_equation_decimals",
-        "predictions_lifetime_percentiles_intervals",
-        "predictions_time_intervals",
-        "predictions_assigned_covariate_values_quantiles",
-        "predictions_assigned_covariate_values_group_unique_levels_limit",
-        "predictions_contours_levels_number",
-        "predictions_predictor_values_in_table",
-        "density_plot_observed_data_number_of_bins",
-        "density_plot_stratify_by_quantiles",
-        "density_plot_stratify_by_group_unique_levels_limit",
-        "probability_plot_stratify_by_quantiles",
-        "probability_plot_stratify_by_group_unique_levels_limit",
-        "confidence_interval_simulation_draws",
-        "seed",
-        "plot_width",
-        "plot_height",
-        mode="before",
-    )
-    @classmethod
-    def _coerce_int_fields(cls, v: Any) -> int:
-        return coerce_int(v, 0)
-
-    @field_validator("predictions_conditional_time", mode="before")
-    @classmethod
-    def _coerce_cond_time(cls, v: Any) -> float:
-        return max(0.0, coerce_float(v, 0.0))
-
-    @field_validator("predictions_lifetime_percentiles_from", "predictions_lifetime_percentiles_step", "predictions_lifetime_percentiles_to",
-                     "predictions_lifetime_percentiles_values", "predictions_time_from", "predictions_time_step", "predictions_time_to",
-                     "predictions_time_percentages", "predictions_csv_file", "export_column_prefix",
-                     "predictions_output_export_predictions_to_dataset_column_prefix",
-                     "predictions_covariate_x_axis_settings_x_axis_from", "predictions_covariate_x_axis_settings_x_axis_to",
-                     "predictions_covariate_x_axis_settings_y_axis_from", "predictions_covariate_x_axis_settings_y_axis_to",
-                     "predictions_contours_levels_survival_time", "predictions_contours_levels_relative_survival_time",
-                     "predictions_contours_levels_survival_probability", "predictions_contours_levels_failure_probability",
-                     "predictions_contours_levels_hazard", "predictions_contours_levels_cumulative_hazard",
-                     "predictions_contours_levels_restricted_mean_survival_time",
-                     "predictions_heatmap_scale_survival_time_from", "predictions_heatmap_scale_survival_time_to",
-                     "predictions_heatmap_scale_relative_survival_time_from", "predictions_heatmap_scale_relative_survival_time_to",
-                     "predictions_heatmap_scale_survival_probability_from", "predictions_heatmap_scale_survival_probability_to",
-                     "predictions_heatmap_scale_failure_probability_from", "predictions_heatmap_scale_failure_probability_to",
-                     "predictions_heatmap_scale_hazard_from", "predictions_heatmap_scale_hazard_to",
-                     "predictions_heatmap_scale_cumulative_hazard_from", "predictions_heatmap_scale_cumulative_hazard_to",
-                     "predictions_heatmap_scale_restricted_mean_survival_time_from", "predictions_heatmap_scale_restricted_mean_survival_time_to",
-                     mode="before")
-    @classmethod
-    def _coerce_str_fields(cls, v: Any) -> str:
-        val = unwrap_qml(v)
-        return "" if val is None else str(val)
+    def _clamp_cond_time(cls, v: float) -> float:
+        return max(0.0, v)
 
 
 # ---------------------------------------------------------------------------
 # Safe Numeric Expression Evaluator & Weighted Statistics Helpers
 # ---------------------------------------------------------------------------
 
-_SAFE_BIN_OPS = {
-    ast.Add: op.add,
-    ast.Sub: op.sub,
-    ast.Mult: op.mul,
-    ast.Div: op.truediv,
-    ast.Pow: op.pow,
-    ast.Mod: op.mod,
-    ast.FloorDiv: op.floordiv,
-}
-
-_SAFE_UNARY_OPS = {
-    ast.UAdd: op.pos,
-    ast.USub: op.neg,
-}
-
-_SAFE_FUNCS: dict[str, Any] = {
-    "abs": abs,
-    "sign": lambda x: 0.0 if x == 0.0 else (1.0 if x > 0.0 else -1.0),
-    "sqrt": math.sqrt,
-    "exp": math.exp,
-    "expm1": math.expm1,
-    "log": lambda x, base=math.e: math.log(x, base),
-    "log1p": math.log1p,
-    "log2": math.log2,
-    "log10": math.log10,
-    "round": round,
-    "floor": math.floor,
-    "ceiling": math.ceil,
-    "ceil": math.ceil,
-    "trunc": math.trunc,
-    "sin": math.sin,
-    "cos": math.cos,
-    "tan": math.tan,
-    "asin": math.asin,
-    "acos": math.acos,
-    "atan": math.atan,
-    "sinh": math.sinh,
-    "cosh": math.cosh,
-    "tanh": math.tanh,
-    "min": min,
-    "max": max,
-    "qnorm": lambda p: float(stats.norm.ppf(p)),
-    "pnorm": lambda x: float(stats.norm.cdf(x)),
-}
-
-_SAFE_CONSTS: dict[str, float] = {
-    "pi": math.pi,
-    "e": math.e,
-    "inf": math.inf,
-    "Inf": math.inf,
-}
-
-
-def _eval_ast_node(node: ast.AST) -> float:
-    if isinstance(node, ast.Expression):
-        return _eval_ast_node(node.body)
-    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
-        return float(node.value)
-    if isinstance(node, ast.Name) and node.id in _SAFE_CONSTS:
-        return _SAFE_CONSTS[node.id]
-    if isinstance(node, ast.UnaryOp) and type(node.op) in _SAFE_UNARY_OPS:
-        return float(_SAFE_UNARY_OPS[type(node.op)](_eval_ast_node(node.operand)))
-    if isinstance(node, ast.BinOp) and type(node.op) in _SAFE_BIN_OPS:
-        return float(_SAFE_BIN_OPS[type(node.op)](_eval_ast_node(node.left), _eval_ast_node(node.right)))
-    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _SAFE_FUNCS:
-        args = [_eval_ast_node(a) for a in node.args]
-        return float(_SAFE_FUNCS[node.func.id](*args))
-    raise ValueError("Unsupported numeric expression")
-
 
 def eval_numeric_expr(expr: Any) -> float:
-    """Safely evaluate a scalar numeric expression (no eval())."""
-    val = unwrap_qml(expr)
-    if isinstance(val, (int, float)) and not isinstance(val, bool):
-        return float(val)
-    text = str(val or "").strip()
-    if not text:
+    """Safely evaluate a scalar numeric expression via `jasp.parse_formula_num`."""
+    val = jasp.qml.unwrap_qml(expr)
+    if val is None or (isinstance(val, str) and not val.strip()):
         raise ValueError("Empty numeric expression")
-    # Convert R caret exponentiation `^` to Python `**`
-    py_expr = text.replace("^", "**")
-    tree = ast.parse(py_expr, mode="eval")
-    res = _eval_ast_node(tree)
-    if not math.isfinite(res):
-        raise ValueError(f"Non-finite expression: {text}")
-    return res
+    return jasp.parse_formula_num(val, name="expression", allow_inf=False)
 
 
 def eval_numeric_list(expr: Any, *, allow_spaces: bool = False) -> list[float]:
     """Safely parse comma/semicolon-separated numeric expressions."""
-    val = unwrap_qml(expr)
+    val = jasp.qml.unwrap_qml(expr)
     if isinstance(val, (int, float)) and not isinstance(val, bool):
         f = float(val)
         if not math.isfinite(f):
@@ -599,9 +419,11 @@ def eval_numeric_list(expr: Any, *, allow_spaces: bool = False) -> list[float]:
     text = str(val or "").strip()
     if not text:
         return []
-    # Strip optional R c(...) wrapper
     if text.startswith("c(") and text.endswith(")"):
-        text = text[2:-1].strip()
+        vals = jasp.eval_formula(text)
+        if any(not math.isfinite(v) for v in vals):
+            raise ValueError(f"Non-finite expression: {text}")
+        return vals
     parts = [p.strip() for p in re.split(r"[,;\n\r\t]+", text) if p.strip()]
     try:
         return [eval_numeric_expr(p) for p in parts]
@@ -1027,7 +849,7 @@ def _transform_covariate_predict(x: np.ndarray, basis: Mapping[str, Any], var_la
 
 def _parse_components_list(raw_components: Any) -> list[list[str]]:
     """Normalize QML `modelTerms[i].components` into list of interaction variable tuples."""
-    comp = unwrap_qml(raw_components)
+    comp = jasp.qml.unwrap_qml(raw_components)
     if not comp:
         return []
     if isinstance(comp, dict):
@@ -1037,21 +859,21 @@ def _parse_components_list(raw_components: Any) -> list[list[str]]:
         return [[comp]] if comp.strip() else []
     out: list[list[str]] = []
     for item in comp:
-        item = unwrap_qml(item)
+        item = jasp.qml.unwrap_qml(item)
         if isinstance(item, str):
             if item.strip():
                 out.append([item.strip()])
         elif isinstance(item, list):
-            vars_in_term = [coerce_single_str(v) for v in item]
+            vars_in_term = [jasp.qml.coerce_single_str(v).strip() for v in item]
             vars_in_term = [v for v in vars_in_term if v]
             if vars_in_term:
                 out.append(vars_in_term)
         elif isinstance(item, dict):
-            sub = unwrap_qml(item.get("components", item.get("value", [])))
+            sub = jasp.qml.unwrap_qml(item.get("components", item.get("value", [])))
             if isinstance(sub, str) and sub.strip():
                 out.append([sub.strip()])
             elif isinstance(sub, list):
-                vars_in_term = [coerce_single_str(v) for v in sub if coerce_single_str(v)]
+                vars_in_term = [s for v in sub if (s := jasp.qml.coerce_single_str(v).strip())]
                 if vars_in_term:
                     out.append(vars_in_term)
     return out
@@ -1071,55 +893,55 @@ def _parse_equation_modifiers(
         return transformations, factor_contrasts, restrictions
 
     for entry in raw_modifiers:
-        entry = unwrap_qml(entry)
+        entry = jasp.qml.unwrap_qml(entry)
         if not isinstance(entry, dict):
             continue
-        m_key = coerce_single_str(entry.get("model", ""))
+        m_key = jasp.qml.coerce_single_str(entry.get("model", "")).strip()
         if m_key != model_name:
             continue
-        preds = unwrap_qml(entry.get("predictors", []))
+        preds = jasp.qml.unwrap_qml(entry.get("predictors", []))
         if not isinstance(preds, list):
             continue
         for row in preds:
-            row = unwrap_qml(row)
+            row = jasp.qml.unwrap_qml(row)
             if not isinstance(row, dict):
                 continue
-            var = coerce_single_str(row.get("variable", ""))
+            var = jasp.qml.coerce_single_str(row.get("variable", "")).strip()
             if not var:
                 continue
             # Parameter restriction on regression coefficients
-            pr_raw = str(unwrap_qml(row.get("parameterRestriction", "")) or "").strip()
+            pr_raw = str(jasp.qml.unwrap_qml(row.get("parameterRestriction", "")) or "").strip()
             if pr_raw:
                 restrictions[var] = eval_numeric_list(pr_raw, allow_spaces=True)
 
             if var in factors_set:
-                coding = str(unwrap_qml(row.get("factorContrast", "treatment")) or "treatment").strip()
-                ref = coerce_single_str(row.get("factorReference", ""))
+                coding = str(jasp.qml.unwrap_qml(row.get("factorContrast", "treatment")) or "treatment").strip()
+                ref = jasp.qml.coerce_single_str(row.get("factorReference", "")).strip()
                 factor_contrasts[var] = {"contrast": coding, "referenceLevel": ref or None}
             else:
-                t_val = str(unwrap_qml(row.get("predictorTransformation", "none")) or "none").strip()
+                t_val = str(jasp.qml.unwrap_qml(row.get("predictorTransformation", "none")) or "none").strip()
                 if t_val != "none":
                     spec: dict[str, Any] = {
                         "transformation": t_val,
-                        "temperatureUnit": str(unwrap_qml(row.get("predictorTransformationFrom", "celsius")) or "celsius").strip().lower(),
+                        "temperatureUnit": str(jasp.qml.unwrap_qml(row.get("predictorTransformationFrom", "celsius")) or "celsius").strip().lower(),
                     }
                     if t_val == "customPower":
-                        b_raw = str(unwrap_qml(row.get("predictorTransformationBase", "10")) or "10").strip()
-                        m_raw = str(unwrap_qml(row.get("predictorTransformationMultiplier", "1")) or "1").strip()
+                        b_raw = str(jasp.qml.unwrap_qml(row.get("predictorTransformationBase", "10")) or "10").strip()
+                        m_raw = str(jasp.qml.unwrap_qml(row.get("predictorTransformationMultiplier", "1")) or "1").strip()
                         spec["logBase"] = eval_numeric_expr(b_raw)
                         spec["logMultiplier"] = eval_numeric_expr(m_raw)
                     elif t_val == "customExponent":
-                        e_raw = str(unwrap_qml(row.get("predictorTransformationExponent", "2")) or "2").strip()
+                        e_raw = str(jasp.qml.unwrap_qml(row.get("predictorTransformationExponent", "2")) or "2").strip()
                         spec["powerExponent"] = eval_numeric_expr(e_raw)
                         spec["powerExponentExpression"] = e_raw
                     elif t_val == "root":
-                        r_raw = str(unwrap_qml(row.get("predictorTransformationRootDegree", "2")) or "2").strip()
+                        r_raw = str(jasp.qml.unwrap_qml(row.get("predictorTransformationRootDegree", "2")) or "2").strip()
                         spec["rootDegree"] = eval_numeric_expr(r_raw)
                         spec["rootDegreeExpression"] = r_raw
                     elif t_val == "polynomial":
-                        spec["polynomialDegree"] = max(1, coerce_int(row.get("predictorTransformationDegree", 2), 2))
+                        spec["polynomialDegree"] = max(1, jasp.qml.coerce_int(row.get("predictorTransformationDegree", 2), 2))
                     elif t_val == "naturalSpline":
-                        spec["splineDf"] = max(1, coerce_int(row.get("predictorTransformationDegreesOfFreedom", 3), 3))
+                        spec["splineDf"] = max(1, jasp.qml.coerce_int(row.get("predictorTransformationDegreesOfFreedom", 3), 3))
                     transformations[var] = spec
     return transformations, factor_contrasts, restrictions
 
@@ -1136,7 +958,7 @@ def _prepare_model_specs(opts: ParametricSurvivalOptions) -> list[dict[str, Any]
 
     prepared: list[dict[str, Any]] = []
     for idx, raw_m in enumerate(raw_models):
-        m = unwrap_qml(raw_m) if isinstance(raw_m, dict) else {}
+        m = jasp.qml.unwrap_qml(raw_m) if isinstance(raw_m, dict) else {}
         m_name = str(m.get("name") or f"model{idx + 1}")
         m_title = str(m.get("title") or f"Model {idx + 1}")
         comps = _parse_components_list(m.get("components", []))
@@ -1147,7 +969,7 @@ def _prepare_model_specs(opts: ParametricSurvivalOptions) -> list[dict[str, Any]
         if opts.model_ancillary_parameter_regression:
             for slot_idx, (a_terms, a_adv, a_mods) in enumerate(anc_lists, start=1):
                 if idx < len(a_terms):
-                    am = unwrap_qml(a_terms[idx]) if isinstance(a_terms[idx], dict) else {}
+                    am = jasp.qml.unwrap_qml(a_terms[idx]) if isinstance(a_terms[idx], dict) else {}
                     am_name = str(am.get("name") or f"ancillary{slot_idx}{m_name}")
                     a_comps = _parse_components_list(am.get("components", []))
                     a_trans, a_contr, a_restr = _parse_equation_modifiers(am_name, a_adv, a_mods, factors_set)
@@ -1207,14 +1029,14 @@ def _parse_fixed_baseline_params(opts: ParametricSurvivalOptions, dist: str) -> 
     target_keys = {f"{qml_key}:1", f"{dist}:1", qml_key, dist}
     fixed: dict[str, float] = {}
     for row in opts.restrict_parameters_values:
-        r = unwrap_qml(row)
+        r = jasp.qml.unwrap_qml(row)
         if not isinstance(r, dict):
             continue
-        rkey = coerce_single_str(r.get("restriction", ""))
+        rkey = jasp.qml.coerce_single_str(r.get("restriction", "")).strip()
         if rkey not in target_keys:
             continue
         for pname, ptrans in zip(spec.pars, spec.transforms):
-            raw_v = unwrap_qml(r.get(pname, ""))
+            raw_v = jasp.qml.unwrap_qml(r.get(pname, ""))
             txt = "" if raw_v is None else str(raw_v).strip()
             if not txt:
                 continue
@@ -3299,7 +3121,7 @@ def _prediction_times(opts: ParametricSurvivalOptions, df_fit: pl.DataFrame, *, 
             raise ValueError("Follow-up percentages must be between 0 and 100.")
         arr = np.unique(np.sort(np.asarray(pcts, dtype=np.float64))) / 100.0 * max_t
     else:  # customAbsolute
-        raw_s = str(unwrap_qml(opts.predictions_time_values) or "").strip()
+        raw_s = str(jasp.qml.unwrap_qml(opts.predictions_time_values) or "").strip()
         if not raw_s or raw_s == "0":
             arr = np.array([0.25, 0.5, 0.75], dtype=np.float64) * max_t
         else:
@@ -3511,25 +3333,25 @@ def _parse_manual_table_input(raw_table: list[Any], var_names: Sequence[str]) ->
     """Parse QML BasicThreeButtonTableView (`[{name, values: [...]}]`) OR list of row dicts."""
     if not raw_table:
         return []
-    first = unwrap_qml(raw_table[0])
+    first = jasp.qml.unwrap_qml(raw_table[0])
     # Format B: user/test passed row dicts `[{"age": 50, "sex": "1"}, ...]`
     if isinstance(first, dict) and "values" not in first:
         out_rows: list[dict[str, str]] = []
         for item in raw_table:
-            d = unwrap_qml(item)
+            d = jasp.qml.unwrap_qml(item)
             if isinstance(d, dict):
                 out_rows.append({str(k): ("" if v is None else str(v).strip()) for k, v in d.items()})
         return out_rows
     # Format A: QML column-major `[{"name": "data 1", "values": ["45", "60"]}, ...]`
     cols_vals: list[list[str]] = []
     for item in raw_table:
-        d = unwrap_qml(item)
+        d = jasp.qml.unwrap_qml(item)
         if not isinstance(d, dict):
             continue
         vals = d.get("values", [])
         if not isinstance(vals, list):
             vals = [vals]
-        cols_vals.append(["" if v is None else str(unwrap_qml(v)).strip() for v in vals])
+        cols_vals.append(["" if v is None else str(jasp.qml.unwrap_qml(v)).strip() for v in vals])
     if not cols_vals:
         return []
     n_rows = len(cols_vals[0])
@@ -6320,9 +6142,9 @@ def _run_diagnostics(
                     # Parse explicit stratify variables or default to model factors
                     sel_strat: list[str] = []
                     for item in opts.probability_plot_stratify_by_variables:
-                        d = unwrap_qml(item)
+                        d = jasp.qml.unwrap_qml(item)
                         if isinstance(d, dict) and d.get("stratify"):
-                            vn = coerce_single_str(d.get("variable", ""))
+                            vn = jasp.qml.coerce_single_str(d.get("variable", "")).strip()
                             if vn in m_vars and vn in df_fit.columns:
                                 sel_strat.append(vn)
                     if not sel_strat:

@@ -8,7 +8,7 @@ from typing import Any, Sequence
 import altair as alt
 import numpy as np
 import polars as pl
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import Field
 from scipy import stats
 
 import jasp
@@ -17,10 +17,6 @@ import jasp_stats
 
 from ._common import (
     censoring_summary_rows,
-    coerce_float,
-    coerce_int,
-    coerce_single_str,
-    coerce_str_list,
     col_to_float_array,
     col_to_str_list,
     decode_col,
@@ -31,7 +27,6 @@ from ._common import (
     resolve_time_unit,
     safe_float,
     slug,
-    unwrap_qml,
 )
 
 
@@ -40,122 +35,58 @@ from ._common import (
 # ---------------------------------------------------------------------------
 
 
-class NonParametricSurvivalOptions(BaseModel):
+class NonParametricSurvivalOptions(jasp.OptionsModel):
     """Typed QML options for `NonParametricSurvivalAnalysis`."""
 
-    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+    time_to_event: jasp.QmlVar = ""
+    event_status: jasp.QmlVar = ""
+    event_indicator: jasp.QmlStr = ""
+    strata: jasp.QmlVars = Field(default_factory=list)
+    weights: jasp.QmlVar = ""
 
-    time_to_event: str = Field(default="", alias="timeToEvent")
-    event_status: str = Field(default="", alias="eventStatus")
-    event_indicator: str = Field(default="", alias="eventIndicator")
-    strata: list[str] = Field(default_factory=list, alias="strata")
-    weights: str = Field(default="", alias="weights")
+    censoring_summary: jasp.QmlBool = False
 
-    censoring_summary: bool = Field(default=False, alias="censoringSummary")
+    tests_log_rank: jasp.QmlBool = False
+    tests_peto_and_peto: jasp.QmlBool = False
+    tests_flemming_harrington: jasp.QmlBool = False
+    tests_flemming_harrington_rho: jasp.QmlFloat = 0.5
 
-    tests_log_rank: bool = Field(default=False, alias="testsLogRank")
-    tests_peto_and_peto: bool = Field(default=False, alias="testsPetoAndPeto")
-    tests_flemming_harrington: bool = Field(default=False, alias="testsFlemmingHarrington")
-    tests_flemming_harrington_rho: float = Field(default=0.5, alias="testsFlemmingHarringtonRho")
-
-    life_table: bool = Field(default=False, alias="lifeTable")
-    life_table_steps_type: str = Field(default="default", alias="lifeTableStepsType")
-    life_table_steps_number: int = Field(default=10, alias="lifeTableStepsNumber")
-    life_table_round_steps: bool = Field(default=True, alias="lifeTableRoundSteps")
-    life_table_steps_from: float = Field(default=0.0, alias="lifeTableStepsFrom")
-    life_table_steps_size: float = Field(default=1.0, alias="lifeTableStepsSize")
-    life_table_steps_to: float = Field(default=0.0, alias="lifeTableStepsTo")
+    life_table: jasp.QmlBool = False
+    life_table_steps_type: jasp.QmlStr = "default"
+    life_table_steps_number: jasp.QmlInt = 10
+    life_table_round_steps: jasp.QmlBool = True
+    life_table_steps_from: jasp.QmlFloat = 0.0
+    life_table_steps_size: jasp.QmlFloat = 1.0
+    life_table_steps_to: jasp.QmlFloat = 0.0
 
     # SurvivalPlot.qml options
-    plot: bool = Field(default=False, alias="plot")
-    plot_type: str = Field(default="survival", alias="plotType")
-    plot_ci: bool = Field(default=True, alias="plotCi")
-    plot_risk_table: bool = Field(default=False, alias="plotRiskTable")
-    plot_risk_table_number_at_risk: bool = Field(default=True, alias="plotRiskTableNumberAtRisk")
-    plot_risk_table_cum_events: bool = Field(
+    plot: jasp.QmlBool = False
+    plot_type: jasp.QmlStr = "survival"
+    plot_ci: jasp.QmlBool = True
+    plot_risk_table: jasp.QmlBool = False
+    plot_risk_table_number_at_risk: jasp.QmlBool = True
+    plot_risk_table_cum_events: jasp.QmlBool = Field(
         default=True, alias="plotRiskTableCumulativeNumberOfObservedEvents"
     )
-    plot_risk_table_cum_censored: bool = Field(
+    plot_risk_table_cum_censored: jasp.QmlBool = Field(
         default=False, alias="plotRiskTableCumulativeNumberOfCensoredObservations"
     )
-    plot_risk_table_interval_events: bool = Field(
+    plot_risk_table_interval_events: jasp.QmlBool = Field(
         default=False, alias="plotRiskTableNumberOfEventsInTimeInterval"
     )
-    plot_risk_table_interval_censored: bool = Field(
+    plot_risk_table_interval_censored: jasp.QmlBool = Field(
         default=False, alias="plotRiskTableNumberOfCensoredObservationsInTimeInterval"
     )
-    plot_risk_table_single_line: bool = Field(
+    plot_risk_table_single_line: jasp.QmlBool = Field(
         default=False, alias="plotRiskTableAsASingleLine"
     )
-    plot_add_quantile: bool = Field(default=False, alias="plotAddQuantile")
-    plot_add_quantile_value: float = Field(default=0.5, alias="plotAddQuantileValue")
-    plot_legend: str = Field(default="bottom", alias="plotLegend")
-    color_palette: str = Field(default="colorblind", alias="colorPalette")
-    plot_theme: str = Field(default="jasp", alias="plotTheme")
-    plot_width: int = Field(default=480, alias="plotWidth")
-    plot_height: int = Field(default=320, alias="plotHeight")
-
-    @field_validator("time_to_event", "event_status", "weights", "event_indicator", mode="before")
-    @classmethod
-    def _coerce_single(cls, v: Any) -> str:
-        return coerce_single_str(v)
-
-    @field_validator("strata", mode="before")
-    @classmethod
-    def _coerce_list(cls, v: Any) -> list[str]:
-        return coerce_str_list(v)
-
-    @field_validator(
-        "life_table_steps_type",
-        "plot_type",
-        "plot_legend",
-        "color_palette",
-        "plot_theme",
-        mode="before",
-    )
-    @classmethod
-    def _coerce_str(cls, v: Any) -> str:
-        return coerce_single_str(v)
-
-    @field_validator(
-        "tests_flemming_harrington_rho",
-        "life_table_steps_from",
-        "life_table_steps_size",
-        "life_table_steps_to",
-        "plot_add_quantile_value",
-        mode="before",
-    )
-    @classmethod
-    def _coerce_num(cls, v: Any) -> float:
-        return coerce_float(v, 0.0)
-
-    @field_validator("life_table_steps_number", "plot_width", "plot_height", mode="before")
-    @classmethod
-    def _coerce_i(cls, v: Any) -> int:
-        return coerce_int(v, 0)
-
-    @field_validator(
-        "censoring_summary",
-        "tests_log_rank",
-        "tests_peto_and_peto",
-        "tests_flemming_harrington",
-        "life_table",
-        "life_table_round_steps",
-        "plot",
-        "plot_ci",
-        "plot_risk_table",
-        "plot_risk_table_number_at_risk",
-        "plot_risk_table_cum_events",
-        "plot_risk_table_cum_censored",
-        "plot_risk_table_interval_events",
-        "plot_risk_table_interval_censored",
-        "plot_risk_table_single_line",
-        "plot_add_quantile",
-        mode="before",
-    )
-    @classmethod
-    def _coerce_bool(cls, v: Any) -> bool:
-        return bool(unwrap_qml(v))
+    plot_add_quantile: jasp.QmlBool = False
+    plot_add_quantile_value: jasp.QmlFloat = 0.5
+    plot_legend: jasp.QmlStr = "bottom"
+    color_palette: jasp.QmlStr = "colorblind"
+    plot_theme: jasp.QmlStr = "jasp"
+    plot_width: jasp.QmlInt = 480
+    plot_height: jasp.QmlInt = 320
 
 
 # ---------------------------------------------------------------------------

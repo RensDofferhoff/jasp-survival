@@ -4,23 +4,18 @@ from __future__ import annotations
 
 import math
 import re
-from typing import Any, Sequence
+from typing import Annotated, Any, Sequence
 
 import altair as alt
 import numpy as np
 import polars as pl
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BeforeValidator, Field, field_validator
 from scipy import optimize, special, stats
 
 import jasp
 import jasp_graphs as jg
 
 from ._common import (
-    coerce_ci,
-    coerce_float,
-    coerce_int,
-    coerce_single_str,
-    coerce_str_list,
     col_to_float_array,
     col_to_str_list,
     emit_aligned_output_columns,
@@ -28,7 +23,6 @@ from ._common import (
     resolve_time_unit_for_columns,
     safe_float,
     slug,
-    unwrap_qml,
 )
 
 # ---------------------------------------------------------------------------
@@ -97,213 +91,123 @@ _LEGEND_ORIENTS = {"bottom", "right", "left", "top"}
 # ---------------------------------------------------------------------------
 
 
-def _coerce_text_field(val: Any, default: str = "") -> str:
-    val = unwrap_qml(val)
-    if val is None:
-        return default
-    if isinstance(val, bool):
-        return default
+def _coerce_text_field(val: Any) -> str:
+    val = jasp.qml.unwrap_qml(val)
+    if val is None or isinstance(val, bool):
+        return ""
     if isinstance(val, (int, float)):
         if isinstance(val, float) and not math.isfinite(val):
-            return default
+            return ""
         return _format_compact_number(float(val))
     return str(val)
 
 
-def _coerce_bool_field(val: Any, default: bool = False) -> bool:
-    val = unwrap_qml(val)
-    if val is None:
-        return default
-    if isinstance(val, bool):
-        return val
-    if isinstance(val, (int, float)):
-        return bool(val)
-    if isinstance(val, str):
-        s = val.strip().lower()
-        if s in ("true", "1", "yes"):
-            return True
-        if s in ("false", "0", "no", ""):
-            return False
-    return bool(val)
+_QmlText = Annotated[str, BeforeValidator(_coerce_text_field)]
 
 
-class RecurrentEventOptions(BaseModel):
+class RecurrentEventOptions(jasp.OptionsModel):
     """Typed options covering RecurrentEventAnalysis.qml and all 4 RecurrentEvent*.qml components."""
 
-    model_config = ConfigDict(populate_by_name=True, extra="ignore")
-
     # Variables & model specification
-    time: str = ""
-    eventCount: str = ""
-    subgroup: list[str] = Field(default_factory=list)
-    model: str = "crowAmsaa"
-    estimationMethod: str = "mle"
-    timeType: str = "cumulative"
+    time: jasp.QmlVar = ""
+    eventCount: jasp.QmlVar = ""
+    subgroup: jasp.QmlVars = Field(default_factory=list)
+    model: jasp.QmlStr = "crowAmsaa"
+    estimationMethod: jasp.QmlStr = "mle"
+    timeType: jasp.QmlStr = "cumulative"
 
     # Statistics section
-    modelSummary: bool = True
-    dataSummary: bool = False
-    coefficients: bool = True
-    coefficientsConfidenceIntervals: bool = True
-    coefficientsConfidenceIntervalsLevel: float = 0.95
-    coefficientsCovarianceMatrix: bool = False
-    piecewiseSegmentEstimates: bool = True
-    piecewiseChangePoints: bool = True
-    fittedModelEquation: bool = False
-    fittedModelEquationDecimals: int = 3
+    modelSummary: jasp.QmlBool = True
+    dataSummary: jasp.QmlBool = False
+    coefficients: jasp.QmlBool = True
+    coefficientsConfidenceIntervals: jasp.QmlBool = True
+    coefficientsConfidenceIntervalsLevel: jasp.QmlCI = 0.95
+    coefficientsCovarianceMatrix: jasp.QmlBool = False
+    piecewiseSegmentEstimates: jasp.QmlBool = True
+    piecewiseChangePoints: jasp.QmlBool = True
+    fittedModelEquation: jasp.QmlBool = False
+    fittedModelEquationDecimals: jasp.QmlInt = 3
 
     # Advanced section
-    confidenceIntervalBounds: str = "twoSided"
-    piecewiseStartingBreakpoints: bool = False
-    piecewiseStartingBreakpointsValues: str = ""
-    setSeed: bool = False
-    seed: int = 1
+    confidenceIntervalBounds: jasp.QmlStr = "twoSided"
+    piecewiseStartingBreakpoints: jasp.QmlBool = False
+    piecewiseStartingBreakpointsValues: _QmlText = ""
+    setSeed: jasp.QmlBool = False
+    seed: jasp.QmlInt = 1
 
     # Predictions (RecurrentEventPredictions.qml)
-    predictionsOutcomeMissionReliability: bool = False
-    predictionsOutcomeSurvivalProbability: bool = False
-    predictionsOutcomeFailureProbability: bool = False
-    predictionsOutcomeCumulativeEvents: bool = False
-    predictionsOutcomeEventIntensity: bool = False
-    predictionsOutcomeCumulativeMeanTimeBetweenEvents: bool = False
-    predictionsOutcomeInstantaneousMeanTimeBetweenEvents: bool = False
+    predictionsOutcomeMissionReliability: jasp.QmlBool = False
+    predictionsOutcomeSurvivalProbability: jasp.QmlBool = False
+    predictionsOutcomeFailureProbability: jasp.QmlBool = False
+    predictionsOutcomeCumulativeEvents: jasp.QmlBool = False
+    predictionsOutcomeEventIntensity: jasp.QmlBool = False
+    predictionsOutcomeCumulativeMeanTimeBetweenEvents: jasp.QmlBool = False
+    predictionsOutcomeInstantaneousMeanTimeBetweenEvents: jasp.QmlBool = False
 
-    predictionsTimeGrid: str = "quantiles"
-    predictionsTimeIntervals: int = 10
-    predictionsTimeFrom: str = ""
-    predictionsTimeStep: str = ""
-    predictionsTimeTo: str = ""
-    predictionsTimePercentages: str = "25, 50, 75"
-    predictionsTimeValues: str = ""
-    predictionsMissionDuration: float = 1.0
+    predictionsTimeGrid: jasp.QmlStr = "quantiles"
+    predictionsTimeIntervals: jasp.QmlInt = 10
+    predictionsTimeFrom: _QmlText = ""
+    predictionsTimeStep: _QmlText = ""
+    predictionsTimeTo: _QmlText = ""
+    predictionsTimePercentages: _QmlText = "25, 50, 75"
+    predictionsTimeValues: _QmlText = ""
+    predictionsMissionDuration: jasp.QmlFloat = 1.0
 
-    predictionsOutputPlot: bool = True
-    predictionsOutputTable: bool = False
-    predictionsOutputTableFormat: str = "wide"
-    predictionsYAxisScale: str = "none"
-    predictionsXAxisTransformation: str = "none"
-    predictionsDisplayConfidenceIntervals: bool = True
-    predictionsDisplayConfidenceIntervalsLevel: float = 0.95
-    plotLegend: str = "right"
-    plotTheme: str = "jasp"
-    predictionsDisplayObservedData: bool = True
-    colorPalette: str = "colorblind"
-    predictionsMergeSeriesAcrossSubgroups: bool = False
-    predictionsMergeTablesAcrossMeasures: bool = False
-    predictionsRoundTimeTableValues: bool = False
+    predictionsOutputPlot: jasp.QmlBool = True
+    predictionsOutputTable: jasp.QmlBool = False
+    predictionsOutputTableFormat: jasp.QmlStr = "wide"
+    predictionsYAxisScale: jasp.QmlStr = "none"
+    predictionsXAxisTransformation: jasp.QmlStr = "none"
+    predictionsDisplayConfidenceIntervals: jasp.QmlBool = True
+    predictionsDisplayConfidenceIntervalsLevel: jasp.QmlCI = 0.95
+    plotLegend: jasp.QmlStr = "right"
+    plotTheme: jasp.QmlStr = "jasp"
+    predictionsDisplayObservedData: jasp.QmlBool = True
+    colorPalette: jasp.QmlStr = "colorblind"
+    predictionsMergeSeriesAcrossSubgroups: jasp.QmlBool = False
+    predictionsMergeTablesAcrossMeasures: jasp.QmlBool = False
+    predictionsRoundTimeTableValues: jasp.QmlBool = False
 
     # Diagnostics (RecurrentEventDiagnostics.qml)
-    residualPlotResidualVsTime: bool = False
-    residualPlotResidualVsPredicted: bool = False
-    residualPlotResidualHistogram: bool = False
-    residualPlotResidualType: str = "pearson"
+    residualPlotResidualVsTime: jasp.QmlBool = False
+    residualPlotResidualVsPredicted: jasp.QmlBool = False
+    residualPlotResidualHistogram: jasp.QmlBool = False
+    residualPlotResidualType: jasp.QmlStr = "pearson"
 
     # Probability plot (RecurrentEventProbabilityPlot.qml)
-    probabilityPlot: bool = False
-    probabilityPlotCanvas: str = "normal"
-    probabilityPlotEmpiricalPoints: bool = True
-    probabilityPlotEmpiricalPointsCoordinates: bool = False
-    probabilityPlotReferenceLine: bool = True
-    probabilityPlotMergePlotsAcrossSubgroups: bool = False
-    probabilityPlotReferenceEnvelope: bool = True
-    probabilityPlotReferenceEnvelopeLevel: float = 0.90
-    probabilityPlotGrid: bool = True
-    probabilityPlotPlottingPosition: str = "median"
-    probabilityPlotLegend: str = "right"
-    probabilityPlotColorPalette: str = "colorblind"
-    probabilityPlotTheme: str = "jasp"
+    probabilityPlot: jasp.QmlBool = False
+    probabilityPlotCanvas: jasp.QmlStr = "normal"
+    probabilityPlotEmpiricalPoints: jasp.QmlBool = True
+    probabilityPlotEmpiricalPointsCoordinates: jasp.QmlBool = False
+    probabilityPlotReferenceLine: jasp.QmlBool = True
+    probabilityPlotMergePlotsAcrossSubgroups: jasp.QmlBool = False
+    probabilityPlotReferenceEnvelope: jasp.QmlBool = True
+    probabilityPlotReferenceEnvelopeLevel: jasp.QmlCI = 0.90
+    probabilityPlotGrid: jasp.QmlBool = True
+    probabilityPlotPlottingPosition: jasp.QmlStr = "median"
+    probabilityPlotLegend: jasp.QmlStr = "right"
+    probabilityPlotColorPalette: jasp.QmlStr = "colorblind"
+    probabilityPlotTheme: jasp.QmlStr = "jasp"
 
     # Export (RecurrentEventExport.qml)
-    exportColumnPrefix: str = "RecurrentEvents"
-    exportResidualsRegression: bool = False
-    exportResidualsResponse: bool = False
-    exportResidualsPearson: bool = False
-    exportResidualsDeviance: bool = False
-    exportResidualsQuantile: bool = False
-    exportFittedValuesCumulativeEvents: bool = False
-    exportFittedValuesIntervalEvents: bool = False
+    exportColumnPrefix: _QmlText = "RecurrentEvents"
+    exportResidualsRegression: jasp.QmlBool = False
+    exportResidualsResponse: jasp.QmlBool = False
+    exportResidualsPearson: jasp.QmlBool = False
+    exportResidualsDeviance: jasp.QmlBool = False
+    exportResidualsQuantile: jasp.QmlBool = False
+    exportFittedValuesCumulativeEvents: jasp.QmlBool = False
+    exportFittedValuesIntervalEvents: jasp.QmlBool = False
 
-    @field_validator("time", "eventCount", mode="before")
+    @field_validator("fittedModelEquationDecimals", mode="after")
     @classmethod
-    def _val_single_var(cls, v: Any) -> str:
-        return coerce_single_str(v)
+    def _clamp_decimals(cls, v: int) -> int:
+        return max(0, min(15, v))
 
-    @field_validator("subgroup", mode="before")
+    @field_validator("predictionsTimeIntervals", mode="after")
     @classmethod
-    def _val_subgroup(cls, v: Any) -> list[str]:
-        return coerce_str_list(v)
-
-    @field_validator(
-        "model",
-        "estimationMethod",
-        "timeType",
-        "confidenceIntervalBounds",
-        "predictionsTimeGrid",
-        "predictionsOutputTableFormat",
-        "predictionsYAxisScale",
-        "predictionsXAxisTransformation",
-        "plotLegend",
-        "plotTheme",
-        "colorPalette",
-        "residualPlotResidualType",
-        "probabilityPlotCanvas",
-        "probabilityPlotPlottingPosition",
-        "probabilityPlotLegend",
-        "probabilityPlotColorPalette",
-        "probabilityPlotTheme",
-        mode="before",
-    )
-    @classmethod
-    def _val_enum_str(cls, v: Any) -> str:
-        return coerce_single_str(v)
-
-    @field_validator(
-        "piecewiseStartingBreakpointsValues",
-        "predictionsTimeFrom",
-        "predictionsTimeStep",
-        "predictionsTimeTo",
-        "predictionsTimePercentages",
-        "predictionsTimeValues",
-        "exportColumnPrefix",
-        mode="before",
-    )
-    @classmethod
-    def _val_text(cls, v: Any) -> str:
-        return _coerce_text_field(v, "")
-
-    @field_validator(
-        "coefficientsConfidenceIntervalsLevel",
-        "predictionsDisplayConfidenceIntervalsLevel",
-        mode="before",
-    )
-    @classmethod
-    def _val_ci95(cls, v: Any) -> float:
-        return coerce_ci(v, 0.95)
-
-    @field_validator("probabilityPlotReferenceEnvelopeLevel", mode="before")
-    @classmethod
-    def _val_ci90(cls, v: Any) -> float:
-        return coerce_ci(v, 0.90)
-
-    @field_validator("predictionsMissionDuration", mode="before")
-    @classmethod
-    def _val_mission_dur(cls, v: Any) -> float:
-        return coerce_float(v, 1.0)
-
-    @field_validator("fittedModelEquationDecimals", mode="before")
-    @classmethod
-    def _val_decimals(cls, v: Any) -> int:
-        return max(0, min(15, coerce_int(v, 3)))
-
-    @field_validator("predictionsTimeIntervals", mode="before")
-    @classmethod
-    def _val_intervals(cls, v: Any) -> int:
-        return max(1, coerce_int(v, 10))
-
-    @field_validator("seed", mode="before")
-    @classmethod
-    def _val_seed(cls, v: Any) -> int:
-        return coerce_int(v, 1)
+    def _clamp_intervals(cls, v: int) -> int:
+        return max(1, v)
 
 
 # ---------------------------------------------------------------------------

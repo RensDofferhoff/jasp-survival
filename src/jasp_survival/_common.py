@@ -15,76 +15,8 @@ import jasp_graphs as jg
 
 
 # ---------------------------------------------------------------------------
-# QML envelope unwrapping, coercions & D11 helpers
+# Numeric conversion & D11 helpers
 # ---------------------------------------------------------------------------
-
-
-def unwrap_qml(val: Any) -> Any:
-    """Recursively unwrap JASP QML `{value, types}` / `{value, optionKey}` envelopes."""
-    if isinstance(val, dict):
-        if "value" in val and set(val.keys()).issubset({"value", "types", "optionKey", "scale"}):
-            return unwrap_qml(val["value"])
-        return {k: unwrap_qml(v) for k, v in val.items()}
-    if isinstance(val, list):
-        return [unwrap_qml(v) for v in val]
-    return val
-
-
-def coerce_single_str(val: Any) -> str:
-    val = unwrap_qml(val)
-    if val is None:
-        return ""
-    if isinstance(val, list):
-        for item in val:
-            s = coerce_single_str(item)
-            if s:
-                return s
-        return ""
-    return str(val).strip()
-
-
-def coerce_str_list(val: Any) -> list[str]:
-    val = unwrap_qml(val)
-    if val is None or val == "":
-        return []
-    if isinstance(val, str):
-        return [val] if val.strip() else []
-    if isinstance(val, list):
-        out: list[str] = []
-        for item in val:
-            s = coerce_single_str(item)
-            if s:
-                out.append(s)
-        return out
-    return [str(val)]
-
-
-def coerce_float(val: Any, default: float = 0.0) -> float:
-    val = unwrap_qml(val)
-    if val is None or val == "":
-        return default
-    try:
-        v = float(val)
-        return v if math.isfinite(v) else default
-    except (TypeError, ValueError):
-        return default
-
-
-def coerce_int(val: Any, default: int = 0) -> int:
-    val = unwrap_qml(val)
-    if val is None or val == "":
-        return default
-    try:
-        return int(round(float(val)))
-    except (TypeError, ValueError):
-        return default
-
-
-def coerce_ci(val: Any, default: float = 0.95) -> float:
-    v = coerce_float(val, default)
-    if v > 1.0:
-        v = v / 100.0
-    return float(np.clip(v, 0.01, 0.99999))
 
 
 def safe_float(val: Any) -> float | None:

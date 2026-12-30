@@ -8,7 +8,7 @@ from typing import Any, Sequence
 import altair as alt
 import numpy as np
 import polars as pl
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import Field, field_validator
 from scipy import linalg, special, stats
 
 import jasp
@@ -17,11 +17,6 @@ import jasp_stats
 
 from ._common import (
     censoring_summary_rows,
-    coerce_ci,
-    coerce_float,
-    coerce_int,
-    coerce_single_str,
-    coerce_str_list,
     col_to_float_array,
     col_to_str_list,
     decode_col,
@@ -33,7 +28,6 @@ from ._common import (
     resolve_time_unit_for_columns,
     safe_float,
     slug,
-    unwrap_qml,
 )
 from .nonparametric import (
     _build_strata_groups,
@@ -51,252 +45,136 @@ INTERACTION_SYMBOL = " \u273b "
 # ---------------------------------------------------------------------------
 
 
-class SemiParametricSurvivalOptions(BaseModel):
+class SemiParametricSurvivalOptions(jasp.OptionsModel):
     """Typed QML options for `SemiParametricSurvivalAnalysis`."""
 
-    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+    censoring_type: jasp.QmlStr = "right"
+    time_to_event: jasp.QmlVar = ""
+    interval_start: jasp.QmlVar = ""
+    interval_end: jasp.QmlVar = ""
+    event_status: jasp.QmlVar = ""
+    event_indicator: jasp.QmlStr = ""
 
-    censoring_type: str = Field(default="right", alias="censoringType")
-    time_to_event: str = Field(default="", alias="timeToEvent")
-    interval_start: str = Field(default="", alias="intervalStart")
-    interval_end: str = Field(default="", alias="intervalEnd")
-    event_status: str = Field(default="", alias="eventStatus")
-    event_indicator: str = Field(default="", alias="eventIndicator")
+    covariates: jasp.QmlVars = Field(default_factory=list)
+    factors: jasp.QmlVars = Field(default_factory=list)
+    weights: jasp.QmlVar = ""
 
-    covariates: list[str] = Field(default_factory=list, alias="covariates")
-    factors: list[str] = Field(default_factory=list, alias="factors")
-    weights: str = Field(default="", alias="weights")
+    censoring_summary: jasp.QmlBool = False
+    method: jasp.QmlStr = "efron"
 
-    censoring_summary: bool = Field(default=False, alias="censoringSummary")
-    method: str = Field(default="efron", alias="method")
+    strata: jasp.QmlVars = Field(default_factory=list)
+    id: jasp.QmlVar = ""
+    cluster: jasp.QmlVar = ""
+    frailty: jasp.QmlVar = ""
+    frailty_distribution: jasp.QmlStr = "gamma"
+    frailty_method: jasp.QmlStr = "em"
+    frailty_method_t_df: jasp.QmlFloat = 5.0
+    frailty_method_fixed: jasp.QmlStr = "theta"
+    frailty_method_fixed_theta: jasp.QmlFloat = 0.0
+    frailty_method_fixed_df: jasp.QmlFloat = 0.0
 
-    strata: list[str] = Field(default_factory=list, alias="strata")
-    id: str = Field(default="", alias="id")
-    cluster: str = Field(default="", alias="cluster")
-    frailty: str = Field(default="", alias="frailty")
-    frailty_distribution: str = Field(default="gamma", alias="frailtyDistribution")
-    frailty_method: str = Field(default="em", alias="frailtyMethod")
-    frailty_method_t_df: float = Field(default=5.0, alias="frailtyMethodTDf")
-    frailty_method_fixed: str = Field(default="theta", alias="frailtyMethodFixed")
-    frailty_method_fixed_theta: float = Field(default=0.0, alias="frailtyMethodFixedTheta")
-    frailty_method_fixed_df: float = Field(default=0.0, alias="frailtyMethodFixedDf")
+    model_terms: list[dict[str, Any]] | None = None
 
-    model_terms: list[dict[str, Any]] | None = Field(default=None, alias="modelTerms")
+    model_fit: jasp.QmlBool = False
+    tests_likelihood_ratio: jasp.QmlBool = False
+    tests_wald: jasp.QmlBool = False
+    tests_score: jasp.QmlBool = False
 
-    model_fit: bool = Field(default=False, alias="modelFit")
-    tests_likelihood_ratio: bool = Field(default=False, alias="testsLikelihoodRatio")
-    tests_wald: bool = Field(default=False, alias="testsWald")
-    tests_score: bool = Field(default=False, alias="testsScore")
+    coefficient_estimate: jasp.QmlBool = True
+    vovk_sellke: jasp.QmlBool = False
+    coefficient_hazard_ratio_estimates: jasp.QmlBool = True
+    coefficient_hazard_ratio_estimates_include_frailty: jasp.QmlBool = False
+    coefficients_confidence_intervals: jasp.QmlBool = True
+    coefficients_confidence_intervals_level: jasp.QmlCI = 0.95
 
-    coefficient_estimate: bool = Field(default=True, alias="coefficientEstimate")
-    vovk_sellke: bool = Field(default=False, alias="vovkSellke")
-    coefficient_hazard_ratio_estimates: bool = Field(
-        default=True, alias="coefficientHazardRatioEstimates"
-    )
-    coefficient_hazard_ratio_estimates_include_frailty: bool = Field(
-        default=False, alias="coefficientHazardRatioEstimatesIncludeFrailty"
-    )
-    coefficients_confidence_intervals: bool = Field(
-        default=True, alias="coefficientsConfidenceIntervals"
-    )
-    coefficients_confidence_intervals_level: float = Field(
-        default=0.95, alias="coefficientsConfidenceIntervalsLevel"
-    )
+    proportional_hazards_table: jasp.QmlBool = False
+    proportional_hazards_plot: jasp.QmlBool = False
+    proportional_hazards_transformation: jasp.QmlStr = "km"
+    proportional_hazards_test_terms: jasp.QmlBool = False
 
-    proportional_hazards_table: bool = Field(default=False, alias="proportionalHazardsTable")
-    proportional_hazards_plot: bool = Field(default=False, alias="proportionalHazardsPlot")
-    proportional_hazards_transformation: str = Field(
-        default="km", alias="proportionalHazardsTransformation"
-    )
-    proportional_hazards_test_terms: bool = Field(default=False, alias="proportionalHazardsTestTerms")
-
-    residual_plot_vs_time: bool = Field(default=False, alias="residualPlotResidualVsTime")
-    residual_plot_vs_predictors: bool = Field(
+    residual_plot_vs_time: jasp.QmlBool = Field(default=False, alias="residualPlotResidualVsTime")
+    residual_plot_vs_predictors: jasp.QmlBool = Field(
         default=False, alias="residualPlotResidualVsPredictors"
     )
-    residual_plot_vs_predicted: bool = Field(
+    residual_plot_vs_predicted: jasp.QmlBool = Field(
         default=False, alias="residualPlotResidualVsPredicted"
     )
-    residual_plot_histogram: bool = Field(default=False, alias="residualPlotResidualHistogram")
-    residual_plot_type: str = Field(default="martingale", alias="residualPlotResidualType")
+    residual_plot_histogram: jasp.QmlBool = Field(
+        default=False, alias="residualPlotResidualHistogram"
+    )
+    residual_plot_type: jasp.QmlStr = Field(default="martingale", alias="residualPlotResidualType")
 
     # SurvivalPlot.qml options
-    plot: bool = Field(default=False, alias="plot")
-    plot_type: str = Field(default="survival", alias="plotType")
-    plot_ci: bool = Field(default=True, alias="plotCi")
-    plot_risk_table: bool = Field(default=False, alias="plotRiskTable")
-    plot_risk_table_number_at_risk: bool = Field(default=True, alias="plotRiskTableNumberAtRisk")
-    plot_risk_table_cum_events: bool = Field(
+    plot: jasp.QmlBool = False
+    plot_type: jasp.QmlStr = "survival"
+    plot_ci: jasp.QmlBool = True
+    plot_risk_table: jasp.QmlBool = False
+    plot_risk_table_number_at_risk: jasp.QmlBool = True
+    plot_risk_table_cum_events: jasp.QmlBool = Field(
         default=True, alias="plotRiskTableCumulativeNumberOfObservedEvents"
     )
-    plot_risk_table_cum_censored: bool = Field(
+    plot_risk_table_cum_censored: jasp.QmlBool = Field(
         default=False, alias="plotRiskTableCumulativeNumberOfCensoredObservations"
     )
-    plot_risk_table_interval_events: bool = Field(
+    plot_risk_table_interval_events: jasp.QmlBool = Field(
         default=False, alias="plotRiskTableNumberOfEventsInTimeInterval"
     )
-    plot_risk_table_interval_censored: bool = Field(
+    plot_risk_table_interval_censored: jasp.QmlBool = Field(
         default=False, alias="plotRiskTableNumberOfCensoredObservationsInTimeInterval"
     )
-    plot_risk_table_single_line: bool = Field(
+    plot_risk_table_single_line: jasp.QmlBool = Field(
         default=False, alias="plotRiskTableAsASingleLine"
     )
-    plot_add_quantile: bool = Field(default=False, alias="plotAddQuantile")
-    plot_add_quantile_value: float = Field(default=0.5, alias="plotAddQuantileValue")
-    plot_legend: str = Field(default="bottom", alias="plotLegend")
-    color_palette: str = Field(default="colorblind", alias="colorPalette")
-    plot_theme: str = Field(default="jasp", alias="plotTheme")
-    plot_width: int = Field(default=480, alias="plotWidth")
-    plot_height: int = Field(default=320, alias="plotHeight")
+    plot_add_quantile: jasp.QmlBool = False
+    plot_add_quantile_value: jasp.QmlFloat = 0.5
+    plot_legend: jasp.QmlStr = "bottom"
+    color_palette: jasp.QmlStr = "colorblind"
+    plot_theme: jasp.QmlStr = "jasp"
+    plot_width: jasp.QmlInt = 480
+    plot_height: jasp.QmlInt = 320
 
     # SurvivalExport.qml options
-    export_column_prefix: str = Field(default="", alias="exportColumnPrefix")
-    export_residuals_martingale: bool = Field(default=False, alias="exportResidualsMartingale")
-    export_residuals_deviance: bool = Field(default=False, alias="exportResidualsDeviance")
-    export_residuals_response: bool = Field(default=False, alias="exportResidualsResponse")
-    export_residuals_cox_snell: bool = Field(default=False, alias="exportResidualsCoxSnell")
-    export_fitted_values_relative_risk: bool = Field(
-        default=False, alias="exportFittedValuesRelativeRisk"
-    )
-    export_fitted_values_linear_predictor: bool = Field(
-        default=False, alias="exportFittedValuesLinearPredictor"
-    )
-    export_fitted_values_mean_survival_time: bool = Field(
-        default=False, alias="exportFittedValuesMeanSurvivalTime"
-    )
-    export_fitted_values_median_survival_time: bool = Field(
-        default=False, alias="exportFittedValuesMedianSurvivalTime"
-    )
-    export_mixture_probabilities: bool = Field(
+    export_column_prefix: jasp.QmlStr = ""
+    export_residuals_martingale: jasp.QmlBool = False
+    export_residuals_deviance: jasp.QmlBool = False
+    export_residuals_response: jasp.QmlBool = False
+    export_residuals_cox_snell: jasp.QmlBool = False
+    export_fitted_values_relative_risk: jasp.QmlBool = False
+    export_fitted_values_linear_predictor: jasp.QmlBool = False
+    export_fitted_values_mean_survival_time: jasp.QmlBool = False
+    export_fitted_values_median_survival_time: jasp.QmlBool = False
+    export_mixture_probabilities: jasp.QmlBool = Field(
         default=False, alias="exportMixtureClassificationComponentProbabilities"
     )
-    export_mixture_index: bool = Field(
+    export_mixture_index: jasp.QmlBool = Field(
         default=False, alias="exportMixtureClassificationComponentIndex"
     )
-
-    @field_validator(
-        "censoring_type",
-        "time_to_event",
-        "interval_start",
-        "interval_end",
-        "event_status",
-        "event_indicator",
-        "weights",
-        "method",
-        "id",
-        "cluster",
-        "frailty",
-        "frailty_distribution",
-        "frailty_method",
-        "frailty_method_fixed",
-        "proportional_hazards_transformation",
-        "residual_plot_type",
-        "plot_type",
-        "plot_legend",
-        "color_palette",
-        "plot_theme",
-        "export_column_prefix",
-        mode="before",
-    )
-    @classmethod
-    def _coerce_single(cls, v: Any) -> str:
-        return coerce_single_str(v)
-
-    @field_validator("covariates", "factors", "strata", mode="before")
-    @classmethod
-    def _coerce_list(cls, v: Any) -> list[str]:
-        return coerce_str_list(v)
 
     @field_validator("model_terms", mode="before")
     @classmethod
     def _coerce_model_terms(cls, v: Any) -> list[dict[str, Any]] | None:
         if v is None:
             return None
-        val = unwrap_qml(v)
+        val = jasp.qml.unwrap_qml(v)
         if val is None:
             return None
         if not isinstance(val, list):
             return []
         out: list[dict[str, Any]] = []
         for item in val:
-            item = unwrap_qml(item)
+            item = jasp.qml.unwrap_qml(item)
             if isinstance(item, dict):
-                comps = coerce_str_list(item.get("components", []))
-                is_nuis = bool(unwrap_qml(item.get("isNuisance", False)))
+                comps = jasp.qml.coerce_str_list(item.get("components", []))
+                is_nuis = jasp.qml.coerce_bool(item.get("isNuisance", False))
                 if comps:
                     out.append({"components": comps, "isNuisance": is_nuis})
             elif isinstance(item, str) and item.strip():
                 out.append({"components": [item.strip()], "isNuisance": False})
             elif isinstance(item, list):
-                comps = coerce_str_list(item)
+                comps = jasp.qml.coerce_str_list(item)
                 if comps:
                     out.append({"components": comps, "isNuisance": False})
         return out
-
-    @field_validator(
-        "frailty_method_t_df",
-        "frailty_method_fixed_theta",
-        "frailty_method_fixed_df",
-        "plot_add_quantile_value",
-        mode="before",
-    )
-    @classmethod
-    def _coerce_num(cls, v: Any) -> float:
-        return coerce_float(v, 0.0)
-
-    @field_validator("coefficients_confidence_intervals_level", mode="before")
-    @classmethod
-    def _coerce_ci_level(cls, v: Any) -> float:
-        return coerce_ci(v, 0.95)
-
-    @field_validator("plot_width", "plot_height", mode="before")
-    @classmethod
-    def _coerce_i(cls, v: Any) -> int:
-        return coerce_int(v, 0)
-
-    @field_validator(
-        "censoring_summary",
-        "model_fit",
-        "tests_likelihood_ratio",
-        "tests_wald",
-        "tests_score",
-        "coefficient_estimate",
-        "vovk_sellke",
-        "coefficient_hazard_ratio_estimates",
-        "coefficient_hazard_ratio_estimates_include_frailty",
-        "coefficients_confidence_intervals",
-        "proportional_hazards_table",
-        "proportional_hazards_plot",
-        "proportional_hazards_test_terms",
-        "residual_plot_vs_time",
-        "residual_plot_vs_predictors",
-        "residual_plot_vs_predicted",
-        "residual_plot_histogram",
-        "plot",
-        "plot_ci",
-        "plot_risk_table",
-        "plot_risk_table_number_at_risk",
-        "plot_risk_table_cum_events",
-        "plot_risk_table_cum_censored",
-        "plot_risk_table_interval_events",
-        "plot_risk_table_interval_censored",
-        "plot_risk_table_single_line",
-        "plot_add_quantile",
-        "export_residuals_martingale",
-        "export_residuals_deviance",
-        "export_residuals_response",
-        "export_residuals_cox_snell",
-        "export_fitted_values_relative_risk",
-        "export_fitted_values_linear_predictor",
-        "export_fitted_values_mean_survival_time",
-        "export_fitted_values_median_survival_time",
-        "export_mixture_probabilities",
-        "export_mixture_index",
-        mode="before",
-    )
-    @classmethod
-    def _coerce_bool(cls, v: Any) -> bool:
-        return bool(unwrap_qml(v))
 
 
 # ---------------------------------------------------------------------------
