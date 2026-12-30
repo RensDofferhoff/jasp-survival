@@ -21,6 +21,7 @@ from scipy import optimize, special, stats
 
 import jasp
 import jasp_graphs as jg
+import jasp_stats as js
 
 from ._common import (
     DIST_SPECS,
@@ -601,13 +602,12 @@ def _build_design_matrix(
                 raw = col_to_str_list(df[col])
             else:
                 raw = [lvls[0]] * n
-            # Fill missing with reference level lvls[0]
-            cleaned = [lvls[0] if (v is None or v not in lvls) else v for v in raw]
-            out: list[tuple[str, np.ndarray]] = []
-            for lvl in lvls[1:]:
-                vec = np.array([1.0 if v == lvl else 0.0 for v in cleaned], dtype=np.float64)
-                out.append((f"{label} ({lvl})", vec))
-            return out
+            # Fill missing with reference level lvls[0] and code via jasp_stats.contrast_matrix
+            lvl_to_idx = {lv: idx for idx, lv in enumerate(lvls)}
+            codes = np.array([lvl_to_idx.get(v, 0) if v is not None else 0 for v in raw], dtype=np.int64)
+            cmat = js.contrast_matrix(len(lvls), scheme="treatment", ref=0)
+            encoded = cmat[codes]
+            return [(f"{label} ({lvl})", encoded[:, j]) for j, lvl in enumerate(lvls[1:])]
         # Continuous covariate
         mean_val = means_map.get(col, 0.0)
         if col in df.columns:
@@ -4168,23 +4168,15 @@ def _km_observed_histogram(
     if len(np.unique(vals)) < 2:
         return None
 
-    if bin_rule == "manual":
-        bins_arg: Any = max(3, min(int(n_bins), 500))
-    elif bin_rule == "sturges":
-        bins_arg = "sturges"
-    elif bin_rule == "scott":
-        bins_arg = "scott"
-    elif bin_rule == "doane":
-        bins_arg = "doane"
-    else:
-        bins_arg = "fd"
-
-    try:
-        _, edges = np.histogram(vals, bins=bins_arg)
-    except Exception:
-        _, edges = np.histogram(vals, bins="sturges")
+    kind = bin_rule if bin_rule in ("manual", "sturges", "scott", "doane", "fd") else "fd"
+    edges, _ = jg.histogram_bin_edges(
+        vals,
+        bin_width_type=kind,
+        manual_bins=max(3, min(int(n_bins), 500)),
+        use_pretty=False,
+    )
     if len(edges) > 501:
-        _, edges = np.histogram(vals, bins=100)
+        edges = np.linspace(float(edges[0]), float(edges[-1]), 101, dtype=np.float64)
     if not log_x:
         edges = np.maximum(0.0, edges)
         edges = np.unique(edges)

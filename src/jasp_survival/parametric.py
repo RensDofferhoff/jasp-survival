@@ -34,6 +34,7 @@ from scipy import integrate, interpolate, optimize, special, stats
 
 import jasp
 import jasp_graphs as jg
+import jasp_stats as js
 
 from ._common import (
     DIST_SPECS,
@@ -445,6 +446,9 @@ def _weighted_sd(x: np.ndarray, w: np.ndarray) -> float:
     tw = float(np.sum(w))
     if tw <= 1.0:
         return 0.0
+    if bool(np.all(w == 1.0)):
+        sd = js.safe_std(x, ddof=1)
+        return sd if math.isfinite(sd) else 0.0
     m = _weighted_mean(x, w)
     v = float(np.sum(w * ((x - m) ** 2)) / (tw - 1.0))
     return math.sqrt(max(0.0, v))
@@ -454,7 +458,7 @@ def _weighted_quantile(x: np.ndarray, w: np.ndarray, probs: Sequence[float] | np
     """Exact R type=7 quantile on a frequency-weighted sample (matches .sapFrequencyQuantile)."""
     p_arr = np.asarray(probs, dtype=np.float64)
     if np.all(w == 1.0):
-        return np.quantile(x, p_arr, method="linear")
+        return js.r_quantile(x, p_arr, qtype=7)
     order = np.argsort(x, kind="mergesort")
     xs = x[order]
     cum = np.cumsum(w[order])
@@ -491,7 +495,7 @@ def _temp_unit_label(unit: str) -> str:
 
 
 def _build_contrast_matrix(levels: Sequence[str], coding: str, ref_level: str | None) -> tuple[np.ndarray, list[str]]:
-    """Build R-parity factor contrast matrix (k x (k-1)) and column suffixes."""
+    """Build R-parity factor contrast matrix (k x (k-1)) and column suffixes via `jasp_stats.contrast_matrix`."""
     k = len(levels)
     if k < 2:
         raise ValueError("Factor requires at least 2 observed levels.")
@@ -501,29 +505,17 @@ def _build_contrast_matrix(levels: Sequence[str], coding: str, ref_level: str | 
             base_idx = list(levels).index(ref_level)
         else:
             base_idx = 0 if c == "treatment" else k - 1
-        non_base = [i for i in range(k) if i != base_idx]
-        mat = np.zeros((k, k - 1), dtype=np.float64)
-        for col_j, lvl_i in enumerate(non_base):
-            mat[lvl_i, col_j] = 1.0
-        col_names = [levels[i] for i in non_base]
+        mat = js.contrast_matrix(k, scheme="treatment", ref=base_idx)
+        col_names = [levels[i] for i in range(k) if i != base_idx]
         return mat, col_names
     if c == "sum":
-        mat = np.zeros((k, k - 1), dtype=np.float64)
-        for j in range(k - 1):
-            mat[j, j] = 1.0
-            mat[k - 1, j] = -1.0
-        return mat, [f"contrast {j + 1} (Sum)" for j in range(k - 1)]
+        return js.contrast_matrix(k, scheme="sum"), [f"contrast {j + 1} (Sum)" for j in range(k - 1)]
     if c == "helmert":
-        mat = np.zeros((k, k - 1), dtype=np.float64)
-        for j in range(k - 1):
-            mat[: j + 1, j] = -1.0
-            mat[j + 1, j] = float(j + 1)
-        return mat, [f"contrast {j + 1} (Helmert)" for j in range(k - 1)]
+        return js.contrast_matrix(k, scheme="helmert"), [f"contrast {j + 1} (Helmert)" for j in range(k - 1)]
     if c == "poly":
-        scores = np.arange(1, k + 1, dtype=np.float64)
-        alpha, norm2 = _fit_orth_poly(scores, np.ones(k, dtype=np.float64), k - 1)
-        mat = _eval_orth_poly(scores, alpha, norm2)
-        return mat, [f"contrast {j + 1} (Orthogonal polynomial)" for j in range(k - 1)]
+        return js.contrast_matrix(k, scheme="poly"), [
+            f"contrast {j + 1} (Orthogonal polynomial)" for j in range(k - 1)
+        ]
     # Fallback to treatment
     return _build_contrast_matrix(levels, "treatment", ref_level)
 
@@ -3568,39 +3560,22 @@ def _make_prob_paper_y_axis(canvas: Mapping[str, Any], show_grid: bool) -> alt.A
 
 
 def _compute_histogram_bins(values: np.ndarray, rule: str, manual_bins: int) -> np.ndarray:
-    """Compute histogram bin edges supporting Sturges, Scott, Doane, FD, and Manual."""
+    """Compute histogram bin edges supporting Sturges, Scott, Doane, FD, and Manual via `jasp_graphs`."""
     vals = values[np.isfinite(values)]
-    n = len(vals)
-    if n < 2:
-        v0 = float(vals[0]) if n == 1 else 0.0
+    if len(vals) < 2:
+        v0 = float(vals[0]) if len(vals) == 1 else 0.0
         return np.array([v0 - 0.5, v0 + 0.5], dtype=np.float64)
-    vmin, vmax = float(np.min(vals)), float(np.max(vals))
-    if vmax <= vmin:
-        return np.array([vmin - 0.5, vmax + 0.5], dtype=np.float64)
-    span = vmax - vmin
     r = (rule or "fd").lower()
-    if r == "manual":
-        nb = max(3, min(manual_bins, 200))
-    elif r == "sturges":
-        nb = max(3, int(math.ceil(math.log2(n) + 1.0)))
-    elif r == "scott":
-        sd = float(np.std(vals, ddof=1))
-        bw = 3.49 * sd * (n ** (-1.0 / 3.0)) if sd > 0 else span / 10.0
-        nb = max(3, min(200, int(math.ceil(span / max(bw, 1e-12)))))
-    elif r == "doane":
-        sd = float(np.std(vals, ddof=0))
-        if n > 2 and sd > 0:
-            skew = float(np.mean(((vals - np.mean(vals)) / sd) ** 3))
-            se_skew = math.sqrt(6.0 * (n - 2.0) / ((n + 1.0) * (n + 3.0)))
-            nb = max(3, int(round(1.0 + math.log2(n) + math.log2(1.0 + abs(skew) / se_skew))))
-        else:
-            nb = max(3, int(math.ceil(math.log2(n) + 1.0)))
-    else:  # fd
-        q75, q25 = np.percentile(vals, [75, 25])
-        iqr = float(q75 - q25)
-        bw = 2.0 * iqr * (n ** (-1.0 / 3.0)) if iqr > 0 else span / max(5.0, math.log2(n) + 1.0)
-        nb = max(3, min(200, int(math.ceil(span / max(bw, 1e-12)))))
-    return np.linspace(vmin, vmax, nb + 1)
+    kind = r if r in ("manual", "sturges", "scott", "doane", "fd") else "fd"
+    edges, _ = jg.histogram_bin_edges(
+        vals,
+        bin_width_type=kind,
+        manual_bins=max(3, min(int(manual_bins), 200)),
+        use_pretty=False,
+    )
+    if len(edges) > 201:
+        edges = np.linspace(float(edges[0]), float(edges[-1]), 201, dtype=np.float64)
+    return edges
 
 
 def _compute_residuals_for_fit(

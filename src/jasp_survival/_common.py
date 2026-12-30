@@ -168,51 +168,13 @@ def col_to_float_array(
         div_us = _DURATION_UNIT_US.get(unit, 1e6)
         raw_num = np.array(series.cast(pl.Int64).cast(pl.Float64).to_numpy(writable=False), dtype=np.float64, copy=True)
         return raw_num * (to_us / div_us)
-    if (
-        dtype
-        in (
-            pl.Float64,
-            pl.Float32,
-            pl.Int64,
-            pl.Int32,
-            pl.Int16,
-            pl.Int8,
-            pl.UInt64,
-            pl.UInt32,
-            pl.UInt16,
-            pl.UInt8,
-            pl.Boolean,
-        )
-        or isinstance(dtype, pl.Decimal)
-    ):
-        return np.array(series.cast(pl.Float64).to_numpy(writable=False), dtype=np.float64, copy=True)
-    raw = col_to_str_list(series)
-    out = np.full(len(raw), np.nan, dtype=np.float64)
-    for i, v in enumerate(raw):
-        if v is None:
-            continue
-        s = str(v).strip()
-        if not s:
-            continue
-        try:
-            out[i] = float(s)
-        except ValueError:
-            pass
-    return out
+    return np.array(jasp.series_to_numeric(series).to_numpy(writable=False), dtype=np.float64, copy=True)
 
 
 def col_to_str_list(series: pl.Series) -> list[str | None]:
     if isinstance(series.dtype, pl.Duration):
         return [None if v is None else str(v) for v in series.to_list()]
-    vals = series.cast(pl.Utf8).to_list()
-    out: list[str | None] = []
-    for v in vals:
-        if v is None:
-            out.append(None)
-        else:
-            s = str(v)
-            out.append(None if s == "" else s)
-    return out
+    return [None if (v is None or v == "") else v for v in jasp.series_to_factor_labels(series)]
 
 
 def recode_event_indicator(series: pl.Series, indicator: Any) -> np.ndarray:

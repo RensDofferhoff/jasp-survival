@@ -257,13 +257,22 @@ def _build_design_matrix(
         if var in fac_set or var in strat_set:
             lvls = factor_levels_map[var]
             raw = factor_vals_map[var]
+            if not lvls:
+                return []
+            cmat = jasp_stats.contrast_matrix(
+                len(lvls),
+                scheme="cell_means" if full_levels else "treatment",
+                ref=0,
+            )
             use_lvls = lvls if full_levels else lvls[1:]
+            lvl_to_idx = {lv: idx for idx, lv in enumerate(lvls)}
+            encoded = np.zeros((len(raw), cmat.shape[1]), dtype=np.float64)
+            for row_i, v in enumerate(raw):
+                idx = lvl_to_idx.get(v)
+                if idx is not None:
+                    encoded[row_i, :] = cmat[idx, :]
             prefix = f"strata({disp})" if var in strat_set else disp
-            out: list[tuple[str, np.ndarray, bool]] = []
-            for lv in use_lvls:
-                arr = np.array([1.0 if v == lv else 0.0 for v in raw], dtype=np.float64)
-                out.append((f"{prefix} ({lv})", arr, True))
-            return out
+            return [(f"{prefix} ({lv})", encoded[:, j], True) for j, lv in enumerate(use_lvls)]
         return [(disp, num_map[var], False)]
 
     cols_list: list[np.ndarray] = []
@@ -745,23 +754,11 @@ def _compute_cox_means(X: np.ndarray, weights: np.ndarray) -> np.ndarray:
 
 
 def _rank_active_cols(Xc: np.ndarray, tol: float = 1e-10) -> np.ndarray:
-    """Identify linearly independent columns of `Xc` (preserving column order like R's QR)."""
-    n, p = Xc.shape
-    if p == 0:
-        return np.array([], dtype=bool)
+    """Identify linearly independent columns of `Xc` via `jasp_stats.qr_independent_cols`."""
+    p = Xc.shape[1]
     keep = np.zeros(p, dtype=bool)
-    basis: list[np.ndarray] = []
-    for j in range(p):
-        col = Xc[:, j].copy()
-        norm0 = float(np.linalg.norm(col))
-        if norm0 < tol:
-            continue
-        for b in basis:
-            col -= float(np.dot(col, b)) * b
-        norm1 = float(np.linalg.norm(col))
-        if norm1 > tol * max(1.0, norm0):
-            basis.append(col / norm1)
-            keep[j] = True
+    if p > 0:
+        keep[jasp_stats.qr_independent_cols(Xc, tol=tol)] = True
     return keep
 
 
@@ -2574,7 +2571,7 @@ def _fit_cox_models_step(
         c_arr = col_to_float_array(df[cov])
         if not bool(np.all(np.isfinite(c_arr))):
             raise ValueError(f"Covariate '{display_map.get(cov, cov)}' contains infinite values.")
-        if n >= 2 and float(np.std(c_arr)) == 0.0:
+        if n >= 2 and jasp_stats.safe_std(c_arr, ddof=0) == 0.0:
             raise ValueError(f"Covariate '{display_map.get(cov, cov)}' has zero variance.")
 
     strata_display = [display_map.get(c, c) for c in strata_cols]
