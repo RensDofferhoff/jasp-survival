@@ -21,6 +21,7 @@ from ._common import (
     col_to_str_list,
     decode_col,
     emit_aligned_output_columns,
+    factor_codes_and_levels,
     format_time_label,
     is_whole_number,
     kaplan_meier_fit,
@@ -231,21 +232,15 @@ def _build_design_matrix(
 
     # Precompute ordered factor levels (preserving `jasp.factor_levels`) and numeric arrays
     factor_levels_map: dict[str, list[str]] = {}
-    factor_vals_map: dict[str, list[str]] = {}
+    factor_codes_map: dict[str, np.ndarray] = {}
     num_map: dict[str, np.ndarray] = {}
 
     referenced = set(c for comps in active_terms for c in comps)
     for col in referenced:
         if col in fac_set or col in strat_set:
-            lvls = jasp.factor_levels(df[col])
-            raw = ["" if v is None else str(v) for v in col_to_str_list(df[col])]
-            present = set(raw)
-            ordered = [lv for lv in lvls if lv in present]
-            for v in raw:
-                if v not in ordered:
-                    ordered.append(v)
+            codes, ordered = factor_codes_and_levels(df[col])
             factor_levels_map[col] = ordered
-            factor_vals_map[col] = raw
+            factor_codes_map[col] = codes
         else:
             num_map[col] = col_to_float_array(df[col])
 
@@ -256,7 +251,7 @@ def _build_design_matrix(
         disp = display_map.get(var, var)
         if var in fac_set or var in strat_set:
             lvls = factor_levels_map[var]
-            raw = factor_vals_map[var]
+            codes = factor_codes_map[var]
             if not lvls:
                 return []
             cmat = jasp_stats.contrast_matrix(
@@ -265,12 +260,7 @@ def _build_design_matrix(
                 ref=0,
             )
             use_lvls = lvls if full_levels else lvls[1:]
-            lvl_to_idx = {lv: idx for idx, lv in enumerate(lvls)}
-            encoded = np.zeros((len(raw), cmat.shape[1]), dtype=np.float64)
-            for row_i, v in enumerate(raw):
-                idx = lvl_to_idx.get(v)
-                if idx is not None:
-                    encoded[row_i, :] = cmat[idx, :]
+            encoded = cmat[codes]
             prefix = f"strata({disp})" if var in strat_set else disp
             return [(f"{prefix} ({lv})", encoded[:, j], True) for j, lv in enumerate(use_lvls)]
         return [(disp, num_map[var], False)]
@@ -348,16 +338,18 @@ def _precompute_strata_data(
     strata_idx: np.ndarray,
     is_counting: bool,
 ) -> list[dict[str, Any]]:
-    """Precompute per-stratum sorted event/risk structures for fast Newton-Raphson & residuals."""
+    """Precompute O(N log N) vectorized per-stratum sorted event/risk structures."""
     n_strata = int(np.max(strata_idx)) + 1 if len(strata_idx) > 0 else 1
     ev_bool = event.astype(bool)
     out: list[dict[str, Any]] = []
 
     for s in range(n_strata):
-        s_idx = np.where(strata_idx == s)[0]
+        s_idx = np.flatnonzero(strata_idx == s)
         if len(s_idx) == 0:
             continue
-        # Sort by (t_end, -event) within stratum
+        # Sort by (t_end, -event) within stratum:
+        # All events at each unique time tk form a contiguous slice [d_start[k], d_end[k]),
+        # and for right-censored data first_risk[k] == d_start[k] identically.
         order_local = np.lexsort((-ev_bool[s_idx].astype(np.int8), t_end[s_idx]))
         idx_ord = s_idx[order_local]
         ts_ord = t_start[idx_ord]
@@ -365,29 +357,34 @@ def _precompute_strata_data(
         ev_ord = ev_bool[idx_ord]
         w_ord = weights[idx_ord]
 
-        ev_positions = np.where(ev_ord)[0]
-        ev_times = np.unique(te_ord[ev_positions])
-        ev_times.sort()
-
-        groups: list[dict[str, Any]] = []
-        for tk in ev_times:
-            d_local = np.where((te_ord == tk) & ev_ord)[0]
-            if not is_counting:
-                first_risk = int(np.searchsorted(te_ord, tk, side="left"))
-                risk_local = None
+        ev_pos = np.flatnonzero(ev_ord)
+        if len(ev_pos) > 0:
+            ev_te = te_ord[ev_pos]
+            is_new = np.empty(len(ev_te), dtype=bool)
+            is_new[0] = True
+            is_new[1:] = ev_te[1:] != ev_te[:-1]
+            grp_in_ev = np.flatnonzero(is_new)
+            ev_times = ev_te[grp_in_ev]
+            d_start = ev_pos[grp_in_ev]
+            m_k = np.diff(np.append(grp_in_ev, len(ev_pos)))
+            d_end = d_start + m_k
+            w_d = np.add.reduceat(w_ord[ev_pos], grp_in_ev).astype(np.float64, copy=False)
+            tied_idx = np.flatnonzero(m_k > 1)
+            if is_counting:
+                enter_k: np.ndarray | None = np.searchsorted(ev_times, ts_ord, side="right")
+                exit_k: np.ndarray | None = np.searchsorted(ev_times, te_ord, side="right")
             else:
-                first_risk = -1
-                risk_local = np.where((ts_ord < tk) & (te_ord >= tk))[0]
-            groups.append(
-                {
-                    "time": float(tk),
-                    "d_local": d_local,
-                    "first_risk": first_risk,
-                    "risk_local": risk_local,
-                    "m_k": len(d_local),
-                    "w_d": float(np.sum(w_ord[d_local])),
-                }
-            )
+                enter_k = None
+                exit_k = None
+        else:
+            ev_times = np.empty(0, dtype=np.float64)
+            d_start = np.empty(0, dtype=np.int64)
+            d_end = np.empty(0, dtype=np.int64)
+            m_k = np.empty(0, dtype=np.int64)
+            w_d = np.empty(0, dtype=np.float64)
+            tied_idx = np.empty(0, dtype=np.int64)
+            enter_k = None
+            exit_k = None
 
         out.append(
             {
@@ -397,10 +394,104 @@ def _precompute_strata_data(
                 "te_ord": te_ord,
                 "ev_ord": ev_ord,
                 "w_ord": w_ord,
-                "groups": groups,
+                "ev_pos": ev_pos,
+                "ev_times": ev_times,
+                "d_start": d_start,
+                "d_end": d_end,
+                "m_k": m_k,
+                "w_d": w_d,
+                "tied_idx": tied_idx,
+                "enter_k": enter_k,
+                "exit_k": exit_k,
             }
         )
     return out
+
+
+def _counting_risk_sums(
+    enter_k: np.ndarray,
+    exit_k: np.ndarray,
+    n_k: int,
+    wr_s: np.ndarray,
+    x_s: np.ndarray | None,
+    need_s2: bool,
+    ts_ord: np.ndarray,
+    te_ord: np.ndarray,
+    ev_times: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
+    """Compute counting-process risk-set sums `(S0, S1, S2)` at `ev_times` in O(N log K + K*p^2)."""
+    p = 0 if x_s is None else x_s.shape[1]
+    if n_k == 0:
+        return (
+            np.empty(0, dtype=np.float64),
+            np.empty((0, p), dtype=np.float64) if x_s is not None else None,
+            np.empty((0, p, p), dtype=np.float64) if (need_s2 and x_s is not None) else None,
+        )
+
+    valid = enter_k < exit_k
+    if not np.any(valid):
+        return (
+            np.zeros(n_k, dtype=np.float64),
+            np.zeros((n_k, p), dtype=np.float64) if x_s is not None else None,
+            np.zeros((n_k, p, p), dtype=np.float64) if (need_s2 and x_s is not None) else None,
+        )
+
+    w_v = wr_s[valid]
+    w_min = float(np.min(w_v))
+    w_max = float(np.max(w_v))
+    # Avoid float64 cancellation on extreme risk dynamic ranges for modest problem sizes
+    use_diff = (w_max <= 1e6 * max(w_min, 1e-300)) or (n_k * len(wr_s) > 5_000_000)
+
+    if use_diff:
+        e_in = enter_k[valid]
+        e_out = exit_k[valid]
+        S0 = np.cumsum(np.bincount(e_in, weights=w_v, minlength=n_k + 1)[:n_k]) - np.cumsum(
+            np.bincount(e_out, weights=w_v, minlength=n_k + 1)[:n_k]
+        )
+        S0 = np.maximum(S0, 0.0)
+        if x_s is not None and p > 0:
+            xv = x_s[valid]
+            S1 = np.empty((n_k, p), dtype=np.float64)
+            for j in range(p):
+                wxj = w_v * xv[:, j]
+                S1[:, j] = np.cumsum(np.bincount(e_in, weights=wxj, minlength=n_k + 1)[:n_k]) - np.cumsum(
+                    np.bincount(e_out, weights=wxj, minlength=n_k + 1)[:n_k]
+                )
+            if need_s2:
+                S2 = np.empty((n_k, p, p), dtype=np.float64)
+                for a in range(p):
+                    for b in range(a, p):
+                        wxx = w_v * xv[:, a] * xv[:, b]
+                        val = np.cumsum(np.bincount(e_in, weights=wxx, minlength=n_k + 1)[:n_k]) - np.cumsum(
+                            np.bincount(e_out, weights=wxx, minlength=n_k + 1)[:n_k]
+                        )
+                        S2[:, a, b] = val
+                        if a != b:
+                            S2[:, b, a] = val
+            else:
+                S2 = None
+        else:
+            S1 = np.zeros((n_k, 0), dtype=np.float64) if x_s is not None else None
+            S2 = np.zeros((n_k, 0, 0), dtype=np.float64) if (need_s2 and x_s is not None) else None
+        return S0, S1, S2
+
+    # Direct additive fallback when risk ratios exceed 1e6 and problem size is modest
+    S0 = np.zeros(n_k, dtype=np.float64)
+    S1 = np.zeros((n_k, p), dtype=np.float64) if x_s is not None else None
+    S2 = np.zeros((n_k, p, p), dtype=np.float64) if (need_s2 and x_s is not None) else None
+    for k in range(n_k):
+        tk = ev_times[k]
+        rl = (ts_ord < tk) & (te_ord >= tk)
+        wr_r = wr_s[rl]
+        S0[k] = float(np.sum(wr_r))
+        if x_s is not None and p > 0:
+            x_r = x_s[rl]
+            assert S1 is not None
+            S1[k] = wr_r @ x_r
+            if need_s2:
+                assert S2 is not None
+                S2[k] = (x_r * wr_r[:, None]).T @ x_r
+    return S0, S1, S2
 
 
 def _exact_dp_group(
@@ -475,121 +566,156 @@ def _cox_eval(
     is_counting: bool,
     compute_derivs: bool = True,
 ) -> tuple[float, np.ndarray, np.ndarray]:
-    """Evaluate Cox partial log-likelihood, score vector U, and Fisher information matrix I."""
+    """Vectorized O(N) Cox partial log-likelihood, score vector U, and Fisher information matrix I."""
     p = Xc.shape[1]
     ll = 0.0
     U = np.zeros(p, dtype=np.float64)
     I = np.zeros((p, p), dtype=np.float64)
+    need_d = compute_derivs and p > 0
 
     eta_clipped = np.clip(eta, -500.0, 500.0)
     risk_all = np.exp(eta_clipped)
 
     for st in strata_data:
-        groups = st["groups"]
-        if not groups:
+        ev_times = st["ev_times"]
+        n_k = len(ev_times)
+        if n_k == 0:
             continue
         idx_ord = st["idx_ord"]
         w_ord = st["w_ord"]
+        ev_pos = st["ev_pos"]
+        d_start = st["d_start"]
+        d_end = st["d_end"]
+        m_k = st["m_k"]
+        w_d = st["w_d"]
+        tied_idx = st["tied_idx"]
+
+        n_s = len(idx_ord)
         eta_s = eta_clipped[idx_ord]
         r_s = risk_all[idx_ord]
         wr_s = w_ord * r_s
         x_s = Xc[idx_ord]
 
-        if not is_counting and method != "exact":
-            # O(n) exact additive reverse cumsum!
-            S0_rev = np.cumsum(wr_s[::-1])[::-1]
-            if compute_derivs and p > 0:
-                S1_rev = np.cumsum((wr_s[:, None] * x_s)[::-1], axis=0)[::-1]
-                x_outer_all = wr_s[:, None, None] * (x_s[:, :, None] * x_s[:, None, :])
-                S2_rev = np.cumsum(x_outer_all[::-1], axis=0)[::-1]
-            else:
-                S1_rev = None
-                S2_rev = None
+        # Vectorized numerator across all events in stratum
+        w_ev = w_ord[ev_pos]
+        ll += float(w_ev @ eta_s[ev_pos])
+        if need_d:
+            U += w_ev @ x_s[ev_pos]
+
+        # Risk-set sums S0 (and S1/S2 when needed)
+        if not is_counting:
+            S0_k = np.cumsum(wr_s[::-1])[::-1][d_start]
+            S1_k = np.cumsum((wr_s[:, None] * x_s)[::-1], axis=0)[::-1][d_start] if need_d else None
+            S2_k = None
         else:
-            S0_rev = S1_rev = S2_rev = None
+            assert st["enter_k"] is not None and st["exit_k"] is not None
+            S0_k, S1_k, S2_k = _counting_risk_sums(
+                st["enter_k"],
+                st["exit_k"],
+                n_k,
+                wr_s,
+                x_s if need_d else None,
+                need_s2=need_d,
+                ts_ord=st["ts_ord"],
+                te_ord=st["te_ord"],
+                ev_times=ev_times,
+            )
 
-        for grp in groups:
-            d_loc = grp["d_local"]
-            m_k = grp["m_k"]
-            w_d = grp["w_d"]
-
-            # Numerator contribution from events at t_k
-            wd_vec = w_ord[d_loc]
-            ll += float(np.sum(wd_vec * eta_s[d_loc]))
-            if compute_derivs and p > 0:
-                U += np.sum(wd_vec[:, None] * x_s[d_loc], axis=0)
-
-            if method == "exact" and m_k > 1:
+        has_ties = len(tied_idx) > 0 and method in ("efron", "exact")
+        if not has_ties:
+            # All event groups use the exact single-event / Breslow denominator
+            A0 = np.maximum(S0_k, 1e-300)
+            ll -= float(w_d @ np.log(A0))
+            if need_d:
+                assert S1_k is not None
+                xb = S1_k / A0[:, None]
+                U -= w_d @ xb
                 if not is_counting:
-                    r_slice = slice(grp["first_risk"], None)
-                    r_risk = r_s[r_slice]
-                    x_risk = x_s[r_slice]
+                    # Exact identity: sum_k (w_d[k]/A0[k]) * S2_k == X_s^T diag(C_obs * wr_s) X_s
+                    c_obs = np.zeros(n_s, dtype=np.float64)
+                    c_obs[d_start] = w_d / A0
+                    C_obs = np.cumsum(c_obs)
+                    I += (x_s * (C_obs * wr_s)[:, None]).T @ x_s - (xb * w_d[:, None]).T @ xb
                 else:
-                    rl = grp["risk_local"]
+                    assert S2_k is not None
+                    I += np.tensordot(w_d / A0, S2_k, axes=([0], [0])) - (xb * w_d[:, None]).T @ xb
+            continue
+
+        # Handle untied groups (m_k == 1) vectorized, then tied groups (m_k > 1)
+        untied = m_k == 1
+        c_obs = np.zeros(n_s, dtype=np.float64) if (need_d and not is_counting) else None
+        c_d_sub = np.zeros(n_s, dtype=np.float64) if (need_d and not is_counting and method == "efron") else None
+
+        if np.any(untied):
+            A0_u = np.maximum(S0_k[untied], 1e-300)
+            w_du = w_d[untied]
+            ll -= float(w_du @ np.log(A0_u))
+            if need_d:
+                assert S1_k is not None
+                xb_u = S1_k[untied] / A0_u[:, None]
+                U -= w_du @ xb_u
+                I -= (xb_u * w_du[:, None]).T @ xb_u
+                if not is_counting:
+                    assert c_obs is not None
+                    c_obs[d_start[untied]] = w_du / A0_u
+                else:
+                    assert S2_k is not None
+                    I += np.tensordot(w_du / A0_u, S2_k[untied], axes=([0], [0]))
+
+        if method == "efron":
+            for k in tied_idx:
+                ds_k = int(d_start[k])
+                de_k = int(d_end[k])
+                mk = int(m_k[k])
+                wr_d = wr_s[ds_k:de_k]
+                D0 = float(np.sum(wr_d))
+                fracs = np.arange(mk, dtype=np.float64) / mk
+                A0_j = np.maximum(S0_k[k] - fracs * D0, 1e-300)
+                w_step = float(w_d[k]) / mk
+                ll -= float(w_step * np.sum(np.log(A0_j)))
+                if need_d:
+                    assert S1_k is not None
+                    x_d = x_s[ds_k:de_k]
+                    D1 = wr_d @ x_d
+                    xb_j = (S1_k[k][None, :] - fracs[:, None] * D1[None, :]) / A0_j[:, None]
+                    U -= w_step * np.sum(xb_j, axis=0)
+                    I -= w_step * (xb_j.T @ xb_j)
+                    inv_A0 = w_step / A0_j
+                    if not is_counting:
+                        assert c_obs is not None and c_d_sub is not None
+                        c_obs[ds_k] += float(np.sum(inv_A0))
+                        c_d_sub[ds_k:de_k] += float(np.sum(inv_A0 * fracs))
+                    else:
+                        assert S2_k is not None
+                        D2 = (x_d * wr_d[:, None]).T @ x_d
+                        I += float(np.sum(inv_A0)) * S2_k[k] - float(np.sum(inv_A0 * fracs)) * D2
+        else:
+            # method == "exact" for tied groups
+            ts_ord = st["ts_ord"]
+            te_ord = st["te_ord"]
+            for k in tied_idx:
+                mk = int(m_k[k])
+                if not is_counting:
+                    ds_k = int(d_start[k])
+                    r_risk = r_s[ds_k:]
+                    x_risk = x_s[ds_k:]
+                else:
+                    tk = ev_times[k]
+                    rl = (ts_ord < tk) & (te_ord >= tk)
                     r_risk = r_s[rl]
                     x_risk = x_s[rl]
-                log_bm, xbar, cov = _exact_dp_group(r_risk, x_risk, m_k, compute_derivs=compute_derivs)
+                log_bm, xbar, cov = _exact_dp_group(r_risk, x_risk, mk, compute_derivs=compute_derivs)
                 ll -= log_bm
-                if compute_derivs and p > 0:
+                if need_d:
                     U -= xbar
                     I += cov
-                continue
 
-            # Risk-set sums S0, S1, S2
-            if not is_counting and S0_rev is not None:
-                fr = grp["first_risk"]
-                S0 = float(S0_rev[fr])
-                if compute_derivs and p > 0:
-                    assert S1_rev is not None and S2_rev is not None
-                    S1 = S1_rev[fr]
-                    S2 = S2_rev[fr]
-                else:
-                    S1 = S2 = None
-            else:
-                if not is_counting:
-                    r_slice = slice(grp["first_risk"], None)
-                    wr_r = wr_s[r_slice]
-                    x_r = x_s[r_slice]
-                else:
-                    rl = grp["risk_local"]
-                    wr_r = wr_s[rl]
-                    x_r = x_s[rl]
-                S0 = float(np.sum(wr_r))
-                if compute_derivs and p > 0:
-                    S1 = wr_r @ x_r
-                    S2 = (x_r * wr_r[:, None]).T @ x_r
-                else:
-                    S1 = S2 = None
-
-            if method == "efron" and m_k > 1:
-                wr_d = wr_s[d_loc]
-                D0 = float(np.sum(wr_d))
-                if compute_derivs and p > 0:
-                    x_d = x_s[d_loc]
-                    D1 = wr_d @ x_d
-                    D2 = (x_d * wr_d[:, None]).T @ x_d
-                else:
-                    D1 = D2 = None
-                w_step = w_d / m_k
-                for j in range(m_k):
-                    frac = j / m_k
-                    A0 = max(S0 - frac * D0, 1e-300)
-                    ll -= w_step * math.log(A0)
-                    if compute_derivs and p > 0:
-                        assert S1 is not None and S2 is not None and D1 is not None and D2 is not None
-                        A1 = S1 - frac * D1
-                        A2 = S2 - frac * D2
-                        xb = A1 / A0
-                        U -= w_step * xb
-                        I += w_step * (A2 / A0 - np.outer(xb, xb))
-            else:
-                A0 = max(S0, 1e-300)
-                ll -= w_d * math.log(A0)
-                if compute_derivs and p > 0:
-                    assert S1 is not None and S2 is not None
-                    xb = S1 / A0
-                    U -= w_d * xb
-                    I += w_d * (S2 / A0 - np.outer(xb, xb))
+        if need_d and not is_counting:
+            assert c_obs is not None
+            C_obs = np.cumsum(c_obs)
+            if c_d_sub is not None:
+                C_obs -= c_d_sub
+            I += (x_s * (C_obs * wr_s)[:, None]).T @ x_s
 
     return ll, U, I
 
@@ -617,39 +743,130 @@ def _cox_eval_sparse_frailty(
     risk_all = np.exp(eta_clipped)
 
     for st in strata_data:
-        groups = st["groups"]
-        if not groups:
+        ev_times = st["ev_times"]
+        n_k = len(ev_times)
+        if n_k == 0:
             continue
         idx_ord = st["idx_ord"]
+        ts_ord = st["ts_ord"]
+        te_ord = st["te_ord"]
         w_ord = st["w_ord"]
+        ev_pos = st["ev_pos"]
+        d_start = st["d_start"]
+        d_end = st["d_end"]
+        m_k = st["m_k"]
+        w_d = st["w_d"]
+
         eta_s = eta_clipped[idx_ord]
         r_s = risk_all[idx_ord]
         wr_s = w_ord * r_s
         x_s = Xc[idx_ord]
         f_s = frail_idx[idx_ord]
+        n_s = len(idx_ord)
 
-        for grp in groups:
-            d_loc = grp["d_local"]
-            m_k = grp["m_k"]
-            w_d = grp["w_d"]
+        # Vectorized numerator across all events in stratum
+        w_ev = w_ord[ev_pos]
+        ll += float(w_ev @ eta_s[ev_pos])
+        if compute_derivs:
+            np.add.at(u_f, f_s[ev_pos], w_ev)
+            if p > 0:
+                u_x += w_ev @ x_s[ev_pos]
 
-            wd_vec = w_ord[d_loc]
-            ll += float(np.sum(wd_vec * eta_s[d_loc]))
-            if compute_derivs:
-                np.add.at(u_f, f_s[d_loc], wd_vec)
-                if p > 0:
-                    u_x += np.sum(wd_vec[:, None] * x_s[d_loc], axis=0)
+        # For right-censored data, walk event groups backwards in O(N + K*G*p) (additive, no O(N^2) slicing)
+        if not is_counting:
+            S0 = 0.0
+            Sf = np.zeros(n_frail, dtype=np.float64) if compute_derivs else None
+            S1 = np.zeros(p, dtype=np.float64) if (compute_derivs and p > 0) else None
+            S2 = np.zeros((p, p), dtype=np.float64) if (compute_derivs and p > 0) else None
+            Sfx = np.zeros((n_frail, p), dtype=np.float64) if (compute_derivs and p > 0) else None
+            cur_pos = n_s
 
-            if not is_counting:
-                r_slice = slice(grp["first_risk"], None)
-                wr_r = wr_s[r_slice]
-                x_r = x_s[r_slice]
-                f_r = f_s[r_slice]
-            else:
-                rl = grp["risk_local"]
-                wr_r = wr_s[rl]
-                x_r = x_s[rl]
-                f_r = f_s[rl]
+            for k in range(n_k - 1, -1, -1):
+                ds_k = int(d_start[k])
+                de_k = int(d_end[k])
+                mk = int(m_k[k])
+                wdk = float(w_d[k])
+
+                wr_new = wr_s[ds_k:cur_pos]
+                S0 += float(np.sum(wr_new))
+                if compute_derivs:
+                    assert Sf is not None
+                    f_new = f_s[ds_k:cur_pos]
+                    np.add.at(Sf, f_new, wr_new)
+                    if p > 0:
+                        assert S1 is not None and S2 is not None and Sfx is not None
+                        x_new = x_s[ds_k:cur_pos]
+                        wrx_new = wr_new[:, None] * x_new
+                        S1 += np.sum(wrx_new, axis=0)
+                        S2 += wrx_new.T @ x_new
+                        np.add.at(Sfx, f_new, wrx_new)
+                cur_pos = ds_k
+
+                if method == "efron" and mk > 1:
+                    wr_d = wr_s[ds_k:de_k]
+                    D0 = float(np.sum(wr_d))
+                    if compute_derivs:
+                        f_d = f_s[ds_k:de_k]
+                        Df = np.bincount(f_d, weights=wr_d, minlength=n_frail).astype(np.float64)
+                        if p > 0:
+                            x_d = x_s[ds_k:de_k]
+                            D1 = wr_d @ x_d
+                            D2 = (x_d * wr_d[:, None]).T @ x_d
+                            Dfx = np.zeros((n_frail, p), dtype=np.float64)
+                            np.add.at(Dfx, f_d, wr_d[:, None] * x_d)
+                        else:
+                            D1 = D2 = Dfx = None
+                    else:
+                        Df = D1 = D2 = Dfx = None
+
+                    w_step = wdk / mk
+                    for j in range(mk):
+                        frac = j / mk
+                        A0 = max(S0 - frac * D0, 1e-300)
+                        ll -= w_step * math.log(A0)
+                        if compute_derivs:
+                            assert Sf is not None and Df is not None
+                            Af = Sf - frac * Df
+                            pf = Af / A0
+                            u_f -= w_step * pf
+                            diag_Iff += w_step * pf * (1.0 - pf)
+                            if p > 0:
+                                assert S1 is not None and S2 is not None and Sfx is not None
+                                assert D1 is not None and D2 is not None and Dfx is not None
+                                A1 = S1 - frac * D1
+                                A2 = S2 - frac * D2
+                                Afx = Sfx - frac * Dfx
+                                xb = A1 / A0
+                                u_x -= w_step * xb
+                                Ixx += w_step * (A2 / A0 - np.outer(xb, xb))
+                                Ifx += w_step * (Afx / A0 - np.outer(pf, xb))
+                else:
+                    A0 = max(S0, 1e-300)
+                    ll -= wdk * math.log(A0)
+                    if compute_derivs:
+                        assert Sf is not None
+                        pf = Sf / A0
+                        u_f -= wdk * pf
+                        diag_Iff += wdk * pf * (1.0 - pf)
+                        if p > 0:
+                            assert S1 is not None and S2 is not None and Sfx is not None
+                            xb = S1 / A0
+                            u_x -= wdk * xb
+                            Ixx += wdk * (S2 / A0 - np.outer(xb, xb))
+                            Ifx += wdk * (Sfx / A0 - np.outer(pf, xb))
+            continue
+
+        # Counting-process sparse frailty
+        for k in range(n_k):
+            tk = ev_times[k]
+            ds_k = int(d_start[k])
+            de_k = int(d_end[k])
+            mk = int(m_k[k])
+            wdk = float(w_d[k])
+            rl = (ts_ord < tk) & (te_ord >= tk)
+            wr_r = wr_s[rl]
+            x_r = x_s[rl]
+            f_r = f_s[rl]
 
             S0 = float(np.sum(wr_r))
             if compute_derivs:
@@ -664,14 +881,14 @@ def _cox_eval_sparse_frailty(
             else:
                 Sf = S1 = S2 = Sfx = None
 
-            if method == "efron" and m_k > 1:
-                wr_d = wr_s[d_loc]
+            if method == "efron" and mk > 1:
+                wr_d = wr_s[ds_k:de_k]
                 D0 = float(np.sum(wr_d))
                 if compute_derivs:
-                    f_d = f_s[d_loc]
+                    f_d = f_s[ds_k:de_k]
                     Df = np.bincount(f_d, weights=wr_d, minlength=n_frail).astype(np.float64)
                     if p > 0:
-                        x_d = x_s[d_loc]
+                        x_d = x_s[ds_k:de_k]
                         D1 = wr_d @ x_d
                         D2 = (x_d * wr_d[:, None]).T @ x_d
                         Dfx = np.zeros((n_frail, p), dtype=np.float64)
@@ -681,9 +898,9 @@ def _cox_eval_sparse_frailty(
                 else:
                     Df = D1 = D2 = Dfx = None
 
-                w_step = w_d / m_k
-                for j in range(m_k):
-                    frac = j / m_k
+                w_step = wdk / mk
+                for j in range(mk):
+                    frac = j / mk
                     A0 = max(S0 - frac * D0, 1e-300)
                     ll -= w_step * math.log(A0)
                     if compute_derivs:
@@ -704,18 +921,18 @@ def _cox_eval_sparse_frailty(
                             Ifx += w_step * (Afx / A0 - np.outer(pf, xb))
             else:
                 A0 = max(S0, 1e-300)
-                ll -= w_d * math.log(A0)
+                ll -= wdk * math.log(A0)
                 if compute_derivs:
                     assert Sf is not None
                     pf = Sf / A0
-                    u_f -= w_d * pf
-                    diag_Iff += w_d * pf * (1.0 - pf)
+                    u_f -= wdk * pf
+                    diag_Iff += wdk * pf * (1.0 - pf)
                     if p > 0:
                         assert S1 is not None and S2 is not None and Sfx is not None
                         xb = S1 / A0
-                        u_x -= w_d * xb
-                        Ixx += w_d * (S2 / A0 - np.outer(xb, xb))
-                        Ifx += w_d * (Sfx / A0 - np.outer(pf, xb))
+                        u_x -= wdk * xb
+                        Ixx += wdk * (S2 / A0 - np.outer(xb, xb))
+                        Ifx += wdk * (Sfx / A0 - np.outer(pf, xb))
 
     return ll, u_f, u_x, diag_Iff, Ifx, Ixx
 
@@ -746,7 +963,7 @@ def _compute_cox_means(X: np.ndarray, weights: np.ndarray) -> np.ndarray:
     for j in range(p):
         col = X[:, j]
         # R coxph default nocenter = c(-1, 0, 1) leaves binary/indicator columns uncentered
-        if np.all(np.isin(col, (-1.0, 0.0, 1.0))):
+        if np.all((col == -1.0) | (col == 0.0) | (col == 1.0)):
             means[j] = 0.0
         else:
             means[j] = float(np.average(col, weights=weights))
@@ -1596,68 +1813,66 @@ def _compute_martingale_residuals(
     expected = np.zeros(n, dtype=np.float64)
 
     for st in strata_data:
-        groups = st["groups"]
-        if not groups:
+        ev_times = st["ev_times"]
+        n_k = len(ev_times)
+        if n_k == 0:
             continue
         idx_ord = st["idx_ord"]
         ts_ord = st["ts_ord"]
         te_ord = st["te_ord"]
-        ev_ord = st["ev_ord"]
         w_ord = st["w_ord"]
+        d_start = st["d_start"]
+        d_end = st["d_end"]
+        m_k = st["m_k"]
+        w_d = st["w_d"]
+        tied_idx = st["tied_idx"]
+
         r_s = risk[idx_ord]
         wr_s = w_ord * r_s
-        n_s = len(idx_ord)
-
-        ev_t = np.array([g["time"] for g in groups], dtype=np.float64)
-        dh_surv = np.zeros(len(groups), dtype=np.float64)
-        dh_dead = np.zeros(len(groups), dtype=np.float64)
 
         if not is_counting:
-            S0_rev = np.cumsum(wr_s[::-1])[::-1]
+            S0_k = np.cumsum(wr_s[::-1])[::-1][d_start]
         else:
-            S0_rev = None
+            assert st["enter_k"] is not None and st["exit_k"] is not None
+            S0_k, _, _ = _counting_risk_sums(
+                st["enter_k"],
+                st["exit_k"],
+                n_k,
+                wr_s,
+                None,
+                need_s2=False,
+                ts_ord=ts_ord,
+                te_ord=te_ord,
+                ev_times=ev_times,
+            )
 
-        for k, grp in enumerate(groups):
-            d_loc = grp["d_local"]
-            m_k = grp["m_k"]
-            w_d = grp["w_d"]
-            if not is_counting:
-                assert S0_rev is not None
-                S0 = float(S0_rev[grp["first_risk"]])
-            else:
-                S0 = float(np.sum(wr_s[grp["risk_local"]]))
+        dh_surv = w_d / np.maximum(S0_k, 1e-300)
+        dh_dead = dh_surv.copy()
 
-            if method == "efron" and m_k > 1:
-                D0 = float(np.sum(wr_s[d_loc]))
-                w_step = w_d / m_k
-                h_s = 0.0
-                h_d = 0.0
-                for j in range(m_k):
-                    frac = j / m_k
-                    A0 = max(S0 - frac * D0, 1e-300)
-                    h_s += w_step / A0
-                    h_d += w_step * (1.0 - frac) / A0
-                dh_surv[k] = h_s
-                dh_dead[k] = h_d
-            else:
-                val = w_d / max(S0, 1e-300)
-                dh_surv[k] = val
-                dh_dead[k] = val
+        if method == "efron" and len(tied_idx) > 0:
+            for k in tied_idx:
+                ds_k = int(d_start[k])
+                de_k = int(d_end[k])
+                mk = int(m_k[k])
+                D0 = float(np.sum(wr_s[ds_k:de_k]))
+                fracs = np.arange(mk, dtype=np.float64) / mk
+                A0_j = np.maximum(S0_k[k] - fracs * D0, 1e-300)
+                w_step = float(w_d[k]) / mk
+                dh_surv[k] = float(np.sum(w_step / A0_j))
+                dh_dead[k] = float(np.sum(w_step * (1.0 - fracs) / A0_j))
 
         cum_h = np.concatenate([[0.0], np.cumsum(dh_surv)])
-        pos_end = np.searchsorted(ev_t, te_ord, side="right")
+        pos_end = np.searchsorted(ev_times, te_ord, side="right")
         if not is_counting:
             h_i = cum_h[pos_end]
         else:
-            pos_start = np.searchsorted(ev_t, ts_ord, side="right")
+            pos_start = np.searchsorted(ev_times, ts_ord, side="right")
             h_i = cum_h[pos_end] - cum_h[pos_start]
 
         # Efron tie adjustment for observations failing at tied event times
-        if method == "efron":
-            for k, grp in enumerate(groups):
-                if grp["m_k"] > 1:
-                    diff = dh_dead[k] - dh_surv[k]
-                    h_i[grp["d_local"]] += diff
+        if method == "efron" and len(tied_idx) > 0:
+            for k in tied_idx:
+                h_i[int(d_start[k]) : int(d_end[k])] += dh_dead[k] - dh_surv[k]
 
         expected[idx_ord] = r_s * h_i
 
@@ -1690,87 +1905,89 @@ def _compute_score_residuals(
     risk = np.exp(np.clip(eta, -500.0, 500.0))
 
     for st in strata_data:
-        groups = st["groups"]
-        if not groups:
+        ev_times = st["ev_times"]
+        n_k = len(ev_times)
+        if n_k == 0:
             continue
         idx_ord = st["idx_ord"]
         ts_ord = st["ts_ord"]
         te_ord = st["te_ord"]
         w_ord = st["w_ord"]
+        ev_pos = st["ev_pos"]
+        d_start = st["d_start"]
+        d_end = st["d_end"]
+        m_k = st["m_k"]
+        w_d = st["w_d"]
+        tied_idx = st["tied_idx"]
+
         r_s = risk[idx_ord]
         wr_s = w_ord * r_s
         x_s = Xc[idx_ord]
         n_s = len(idx_ord)
         L_s = np.zeros((n_s, p), dtype=np.float64)
 
-        ev_t = np.array([g["time"] for g in groups], dtype=np.float64)
-        n_g = len(groups)
-        dh_surv = np.zeros(n_g, dtype=np.float64)
-        dh_xbar_surv = np.zeros((n_g, p), dtype=np.float64)
-
         if not is_counting:
-            S0_rev = np.cumsum(wr_s[::-1])[::-1]
-            S1_rev = np.cumsum((wr_s[:, None] * x_s)[::-1], axis=0)[::-1]
+            S0_k = np.cumsum(wr_s[::-1])[::-1][d_start]
+            S1_k = np.cumsum((wr_s[:, None] * x_s)[::-1], axis=0)[::-1][d_start]
         else:
-            S0_rev = S1_rev = None
+            assert st["enter_k"] is not None and st["exit_k"] is not None
+            S0_k, S1_k, _ = _counting_risk_sums(
+                st["enter_k"],
+                st["exit_k"],
+                n_k,
+                wr_s,
+                x_s,
+                need_s2=False,
+                ts_ord=ts_ord,
+                te_ord=te_ord,
+                ev_times=ev_times,
+            )
+            assert S1_k is not None
 
-        for k, grp in enumerate(groups):
-            d_loc = grp["d_local"]
-            m_k = grp["m_k"]
-            w_d = grp["w_d"]
+        A0 = np.maximum(S0_k, 1e-300)
+        xb_k = S1_k / A0[:, None]
+        dh_surv = w_d / A0
+        dh_xbar_surv = dh_surv[:, None] * xb_k
 
-            if not is_counting:
-                assert S0_rev is not None and S1_rev is not None
-                S0 = float(S0_rev[grp["first_risk"]])
-                S1 = S1_rev[grp["first_risk"]]
-            else:
-                rl = grp["risk_local"]
-                S0 = float(np.sum(wr_s[rl]))
-                S1 = wr_s[rl] @ x_s[rl]
-
-            if method == "efron" and m_k > 1:
-                wr_d = wr_s[d_loc]
+        if method == "efron" and len(tied_idx) > 0:
+            for k in tied_idx:
+                ds_k = int(d_start[k])
+                de_k = int(d_end[k])
+                mk = int(m_k[k])
+                wr_d = wr_s[ds_k:de_k]
+                x_d = x_s[ds_k:de_k]
                 D0 = float(np.sum(wr_d))
-                D1 = wr_d @ x_s[d_loc]
-                w_step = w_d / m_k
-                xbar_avg = np.zeros(p, dtype=np.float64)
-                h_s = 0.0
-                hx_s = np.zeros(p, dtype=np.float64)
-                h_d = 0.0
-                hx_d = np.zeros(p, dtype=np.float64)
-                for j in range(m_k):
-                    frac = j / m_k
-                    A0 = max(S0 - frac * D0, 1e-300)
-                    xb = (S1 - frac * D1) / A0
-                    xbar_avg += xb / m_k
-                    h_s += w_step / A0
-                    hx_s += (w_step / A0) * xb
-                    h_d += w_step * (1.0 - frac) / A0
-                    hx_d += (w_step * (1.0 - frac) / A0) * xb
+                D1 = wr_d @ x_d
+                fracs = np.arange(mk, dtype=np.float64) / mk
+                A0_j = np.maximum(S0_k[k] - fracs * D0, 1e-300)
+                xb_j = (S1_k[k][None, :] - fracs[:, None] * D1[None, :]) / A0_j[:, None]
+                w_step = float(w_d[k]) / mk
+                h_s_vec = w_step / A0_j
+                h_d_vec = w_step * (1.0 - fracs) / A0_j
+                h_s = float(np.sum(h_s_vec))
+                hx_s = h_s_vec @ xb_j
+                h_d = float(np.sum(h_d_vec))
+                hx_d = h_d_vec @ xb_j
                 dh_surv[k] = h_s
                 dh_xbar_surv[k] = hx_s
-                # Direct event term + Efron tie adjustment to compensator on dying obs
-                L_s[d_loc] += x_s[d_loc] - xbar_avg[None, :]
-                L_s[d_loc] -= r_s[d_loc, None] * (
-                    (h_d - h_s) * x_s[d_loc] - (hx_d - hx_s)[None, :]
+                xb_k[k] = np.mean(xb_j, axis=0)
+                # Efron tie adjustment to compensator on dying obs
+                L_s[ds_k:de_k] -= r_s[ds_k:de_k, None] * (
+                    (h_d - h_s) * x_d - (hx_d - hx_s)[None, :]
                 )
-            else:
-                A0 = max(S0, 1e-300)
-                xb = S1 / A0
-                h_s = w_d / A0
-                dh_surv[k] = h_s
-                dh_xbar_surv[k] = h_s * xb
-                L_s[d_loc] += x_s[d_loc] - xb[None, :]
+
+        # Direct event term across all events in stratum
+        L_s[ev_pos] += x_s[ev_pos] - np.repeat(xb_k, m_k, axis=0)
 
         # Compensator: -r_i * sum_{t_k in (t_start, t_end]} dh_k * (x_i - xbar_k)
         cum_h = np.concatenate([[0.0], np.cumsum(dh_surv)])
         cum_hx = np.vstack([np.zeros((1, p), dtype=np.float64), np.cumsum(dh_xbar_surv, axis=0)])
-        pos_end = np.searchsorted(ev_t, te_ord, side="right")
+        pos_end = np.searchsorted(ev_times, te_ord, side="right")
         if not is_counting:
             H_i = cum_h[pos_end]
             HX_i = cum_hx[pos_end]
         else:
-            pos_start = np.searchsorted(ev_t, ts_ord, side="right")
+            pos_start = np.searchsorted(ev_times, ts_ord, side="right")
             H_i = cum_h[pos_end] - cum_h[pos_start]
             HX_i = cum_hx[pos_end] - cum_hx[pos_start]
 
@@ -1793,58 +2010,378 @@ def _compute_schoenfeld_residuals(
     """
     p = Xc.shape[1]
     risk = np.exp(np.clip(eta, -500.0, 500.0))
-    rows: list[np.ndarray] = []
-    times: list[float] = []
-    orig_idx: list[int] = []
+    row_blocks: list[np.ndarray] = []
+    time_blocks: list[np.ndarray] = []
+    orig_blocks: list[np.ndarray] = []
 
     for st in strata_data:
-        groups = st["groups"]
-        if not groups:
+        ev_times = st["ev_times"]
+        n_k = len(ev_times)
+        if n_k == 0:
             continue
         idx_ord = st["idx_ord"]
         w_ord = st["w_ord"]
+        ev_pos = st["ev_pos"]
+        d_start = st["d_start"]
+        d_end = st["d_end"]
+        m_k = st["m_k"]
+        tied_idx = st["tied_idx"]
+
         r_s = risk[idx_ord]
         wr_s = w_ord * r_s
         x_s = Xc[idx_ord]
 
         if not is_counting:
-            S0_rev = np.cumsum(wr_s[::-1])[::-1]
-            S1_rev = np.cumsum((wr_s[:, None] * x_s)[::-1], axis=0)[::-1]
+            S0_k = np.cumsum(wr_s[::-1])[::-1][d_start]
+            S1_k = np.cumsum((wr_s[:, None] * x_s)[::-1], axis=0)[::-1][d_start]
         else:
-            S0_rev = S1_rev = None
+            assert st["enter_k"] is not None and st["exit_k"] is not None
+            S0_k, S1_k, _ = _counting_risk_sums(
+                st["enter_k"],
+                st["exit_k"],
+                n_k,
+                wr_s,
+                x_s,
+                need_s2=False,
+                ts_ord=st["ts_ord"],
+                te_ord=st["te_ord"],
+                ev_times=ev_times,
+            )
+            assert S1_k is not None
 
-        for grp in groups:
-            d_loc = grp["d_local"]
-            m_k = grp["m_k"]
-            if not is_counting:
-                assert S0_rev is not None and S1_rev is not None
-                S0 = float(S0_rev[grp["first_risk"]])
-                S1 = S1_rev[grp["first_risk"]]
-            else:
-                rl = grp["risk_local"]
-                S0 = float(np.sum(wr_s[rl]))
-                S1 = wr_s[rl] @ x_s[rl]
-
-            if method == "efron" and m_k > 1:
-                wr_d = wr_s[d_loc]
+        xb_k = S1_k / np.maximum(S0_k, 1e-300)[:, None]
+        if method == "efron" and len(tied_idx) > 0:
+            for k in tied_idx:
+                ds_k = int(d_start[k])
+                de_k = int(d_end[k])
+                mk = int(m_k[k])
+                wr_d = wr_s[ds_k:de_k]
                 D0 = float(np.sum(wr_d))
-                D1 = wr_d @ x_s[d_loc]
-                xb = np.zeros(p, dtype=np.float64)
-                for j in range(m_k):
-                    frac = j / m_k
-                    A0 = max(S0 - frac * D0, 1e-300)
-                    xb += ((S1 - frac * D1) / A0) / m_k
-            else:
-                xb = S1 / max(S0, 1e-300)
+                D1 = wr_d @ x_s[ds_k:de_k]
+                fracs = np.arange(mk, dtype=np.float64) / mk
+                A0_j = np.maximum(S0_k[k] - fracs * D0, 1e-300)
+                xb_k[k] = np.mean((S1_k[k][None, :] - fracs[:, None] * D1[None, :]) / A0_j[:, None], axis=0)
 
-            for loc in d_loc:
-                rows.append(x_s[loc] - xb)
-                times.append(grp["time"])
-                orig_idx.append(int(idx_ord[loc]))
+        row_blocks.append(x_s[ev_pos] - np.repeat(xb_k, m_k, axis=0))
+        time_blocks.append(np.repeat(ev_times, m_k))
+        orig_blocks.append(idx_ord[ev_pos])
 
-    if not rows:
+    if not row_blocks:
         return np.zeros((0, p), dtype=np.float64), np.array([], dtype=np.float64), np.array([], dtype=np.int64)
-    return np.vstack(rows), np.array(times, dtype=np.float64), np.array(orig_idx, dtype=np.int64)
+    return np.vstack(row_blocks), np.concatenate(time_blocks), np.concatenate(orig_blocks).astype(np.int64, copy=False)
+
+
+def _concordance_stratum_right_censored(
+    te_s: np.ndarray,
+    ev_s: np.ndarray,
+    eta_s: np.ndarray,
+    w_s: np.ndarray,
+    s_idx: np.ndarray,
+    inf: np.ndarray,
+) -> tuple[float, float, float]:
+    """Exact O(N log N) vectorized merge-sort Harrell C + IJ influence for a right-censored stratum."""
+    n = len(te_s)
+    order = np.lexsort((ev_s.astype(np.int8), -te_s))
+    te = te_s[order]
+    ev_orig = ev_s[order]
+    ev = ev_orig.copy()
+    eta = eta_s[order].copy()
+    w = w_s[order].copy()
+    orig = s_idx[order].copy()
+
+    same_ev_tie = ev_orig[1:] & ev_orig[:-1] & (te[1:] == te[:-1])
+    if np.any(same_ev_tie):
+        idx_arr = np.arange(n, dtype=np.int64)
+        change = np.ones(n, dtype=bool)
+        change[1:] = ~same_ev_tie
+        run_start: np.ndarray | None = np.maximum.accumulate(np.where(change, idx_arr, 0))
+        ends_flag = np.ones(n, dtype=bool)
+        ends_flag[:-1] = ~same_ev_tie
+        run_end: np.ndarray | None = np.minimum.accumulate(np.where(ends_flag, idx_arr + 1, n)[::-1])[::-1]
+        has_ties = True
+    else:
+        run_start = None
+        run_end = None
+        has_ties = False
+
+    totals = [0.0, 0.0, 0.0]
+    leaf = 96
+
+    def _solve(lo: int, hi: int) -> None:
+        m = hi - lo
+        if m <= 1:
+            return
+        if has_ties and ev_orig[lo]:
+            assert run_end is not None
+            if int(run_end[lo]) >= hi:
+                p_ord = np.argsort(eta[lo:hi], kind="mergesort")
+                eta[lo:hi] = eta[lo:hi][p_ord]
+                w[lo:hi] = w[lo:hi][p_ord]
+                orig[lo:hi] = orig[lo:hi][p_ord]
+                ev[lo:hi] = ev[lo:hi][p_ord]
+                return
+
+        if m <= leaf:
+            sl_te = te[lo:hi]
+            sl_ev = ev[lo:hi]
+            sl_eta = eta[lo:hi]
+            sl_w = w[lo:hi]
+            sl_orig = orig[lo:hi]
+            ev_loc = np.flatnonzero(sl_ev)
+            if len(ev_loc) > 0:
+                comp = np.arange(m)[None, :] < ev_loc[:, None]
+                if has_ties:
+                    comp &= ~(sl_ev[None, :] & (sl_te[None, :] == sl_te[ev_loc, None]))
+                eb = sl_eta[ev_loc, None]
+                ea = sl_eta[None, :]
+                wb = sl_w[ev_loc]
+                wa = sl_w[None, :]
+                c_m = comp & (eb > ea)
+                d_m = comp & (eb < ea)
+                t_m = comp & (eb == ea)
+                wc_b = (c_m * wa).sum(axis=1)
+                wd_b = (d_m * wa).sum(axis=1)
+                wt_b = (t_m * wa).sum(axis=1)
+                totals[0] += float(wb @ wc_b)
+                totals[1] += float(wb @ wd_b)
+                totals[2] += float(wb @ wt_b)
+                b_orig = sl_orig[ev_loc]
+                inf[b_orig, 0] += wc_b
+                inf[b_orig, 1] += wd_b
+                inf[b_orig, 2] += wt_b
+                inf[sl_orig, 0] += wb @ c_m
+                inf[sl_orig, 1] += wb @ d_m
+                inf[sl_orig, 2] += wb @ t_m
+            p_ord = np.argsort(sl_eta, kind="mergesort")
+            eta[lo:hi] = sl_eta[p_ord]
+            w[lo:hi] = sl_w[p_ord]
+            orig[lo:hi] = sl_orig[p_ord]
+            ev[lo:hi] = sl_ev[p_ord]
+            return
+
+        mid = (lo + hi) >> 1
+        if has_ties and ev_orig[mid - 1] and ev_orig[mid] and te[mid - 1] == te[mid]:
+            assert run_start is not None and run_end is not None
+            rs = int(run_start[mid])
+            re = int(run_end[mid])
+            if rs > lo and re < hi:
+                mid = rs if (mid - rs) <= (re - mid) else re
+            elif rs > lo:
+                mid = rs
+            else:
+                mid = re
+
+        _solve(lo, mid)
+        _solve(mid, hi)
+
+        r_ev_local = np.flatnonzero(ev[mid:hi])
+        if len(r_ev_local) > 0:
+            r_ev_pos = mid + r_ev_local
+            L_eta = eta[lo:mid]
+            L_w = w[lo:mid]
+            L_orig = orig[lo:mid]
+            Re_eta = eta[r_ev_pos]
+            Re_w = w[r_ev_pos]
+            Re_orig = orig[r_ev_pos]
+
+            L_pref = np.empty(len(L_w) + 1, dtype=np.float64)
+            L_pref[0] = 0.0
+            np.cumsum(L_w, out=L_pref[1:])
+            L_tot = L_pref[-1]
+
+            p_lo = np.searchsorted(L_eta, Re_eta, side="left")
+            p_hi = np.searchsorted(L_eta, Re_eta, side="right")
+            w_lt = L_pref[p_lo]
+            w_le = L_pref[p_hi]
+            w_eq = w_le - w_lt
+            w_gt = L_tot - w_le
+
+            totals[0] += float(Re_w @ w_lt)
+            totals[1] += float(Re_w @ w_gt)
+            totals[2] += float(Re_w @ w_eq)
+
+            inf[Re_orig, 0] += w_lt
+            inf[Re_orig, 1] += w_gt
+            inf[Re_orig, 2] += w_eq
+
+            Re_pref = np.empty(len(Re_w) + 1, dtype=np.float64)
+            Re_pref[0] = 0.0
+            np.cumsum(Re_w, out=Re_pref[1:])
+            Re_tot = Re_pref[-1]
+
+            q_lo = np.searchsorted(Re_eta, L_eta, side="left")
+            q_hi = np.searchsorted(Re_eta, L_eta, side="right")
+            ew_lt = Re_pref[q_lo]
+            ew_le = Re_pref[q_hi]
+            ew_eq = ew_le - ew_lt
+            ew_gt = Re_tot - ew_le
+
+            inf[L_orig, 0] += ew_gt
+            inf[L_orig, 1] += ew_lt
+            inf[L_orig, 2] += ew_eq
+
+        p_ord = np.argsort(eta[lo:hi], kind="stable")
+        eta[lo:hi] = eta[lo:hi][p_ord]
+        w[lo:hi] = w[lo:hi][p_ord]
+        orig[lo:hi] = orig[lo:hi][p_ord]
+        ev[lo:hi] = ev[lo:hi][p_ord]
+
+    _solve(0, n)
+    return totals[0], totals[1], totals[2]
+
+
+def _concordance_stratum_counting(
+    ts_s: np.ndarray,
+    te_s: np.ndarray,
+    ev_s: np.ndarray,
+    eta_s: np.ndarray,
+    w_s: np.ndarray,
+    s_idx: np.ndarray,
+    inf: np.ndarray,
+) -> tuple[float, float, float]:
+    """Exact O(N log N) Fenwick-tree sweep Harrell C + IJ influence for a counting-process stratum."""
+    n = len(te_s)
+    uniq_eta, ranks = np.unique(eta_s, return_inverse=True)
+    m = len(uniq_eta)
+    ranks1 = (ranks + 1).tolist()
+    w_list = w_s.tolist()
+    ts_list = ts_s.tolist()
+    te_list = te_s.tolist()
+    ev_list = ev_s.tolist()
+    orig_list = s_idx.tolist()
+    valid_comp = ts_s < te_s
+    valid_list = valid_comp.tolist()
+
+    tree = [0.0] * (m + 2)
+
+    def _bit_add(idx_b: int, val: float) -> None:
+        while idx_b <= m:
+            tree[idx_b] += val
+            idx_b += idx_b & -idx_b
+
+    def _bit_prefix(idx_b: int) -> float:
+        s_v = 0.0
+        while idx_b > 0:
+            s_v += tree[idx_b]
+            idx_b -= idx_b & -idx_b
+        return s_v
+
+    # Pass 1 (descending time): event influence & global concordant/discordant/tied totals
+    end_ord = np.lexsort((ev_s.astype(np.int8), -te_s)).tolist()
+    start_ord = np.argsort(-ts_s, kind="mergesort").tolist()
+    tot_c = tot_d = tot_tx = 0.0
+    total_w_in = 0.0
+    added = [False] * n
+    p_end = 0
+    p_start = 0
+
+    while p_end < n:
+        t_val = te_list[end_ord[p_end]]
+        while p_start < n and ts_list[start_ord[p_start]] >= t_val:
+            j = start_ord[p_start]
+            if added[j]:
+                wj = w_list[j]
+                _bit_add(ranks1[j], -wj)
+                total_w_in -= wj
+                added[j] = False
+            p_start += 1
+
+        p2 = p_end
+        while p2 < n and te_list[end_ord[p2]] == t_val:
+            p2 += 1
+
+        ev_start = p_end
+        while ev_start < p2 and not ev_list[end_ord[ev_start]]:
+            j = end_ord[ev_start]
+            if valid_list[j] and ts_list[j] < t_val:
+                wj = w_list[j]
+                _bit_add(ranks1[j], wj)
+                total_w_in += wj
+                added[j] = True
+            ev_start += 1
+
+        for k in range(ev_start, p2):
+            i = end_ord[k]
+            r = ranks1[i]
+            wi = w_list[i]
+            lt = _bit_prefix(r - 1)
+            le = _bit_prefix(r)
+            eq = le - lt
+            gt = total_w_in - le
+            tot_c += wi * lt
+            tot_d += wi * gt
+            tot_tx += wi * eq
+            gi = orig_list[i]
+            inf[gi, 0] += lt
+            inf[gi, 1] += gt
+            inf[gi, 2] += eq
+
+        for k in range(ev_start, p2):
+            j = end_ord[k]
+            if valid_list[j] and ts_list[j] < t_val:
+                wj = w_list[j]
+                _bit_add(ranks1[j], wj)
+                total_w_in += wj
+                added[j] = True
+
+        p_end = p2
+
+    # Pass 2 (ascending time): comparator influence inf[j]
+    tree = [0.0] * (m + 2)
+    tot_ev_w = 0.0
+    ev_pos_asc = np.flatnonzero(ev_s)
+    ev_ord_asc = ev_pos_asc[np.argsort(te_s[ev_pos_asc], kind="mergesort")].tolist()
+    n_ev = len(ev_ord_asc)
+
+    v_idx = np.flatnonzero(valid_comp)
+    v_ev = v_idx[ev_s[v_idx]]
+    v_ce = v_idx[~ev_s[v_idx]]
+    q_ev_end = v_ev[np.argsort(te_s[v_ev], kind="mergesort")].tolist()
+    q_ce_end = v_ce[np.argsort(te_s[v_ce], kind="mergesort")].tolist()
+    q_start = v_idx[np.argsort(ts_s[v_idx], kind="mergesort")].tolist()
+
+    pe = p_qe = p_qc = p_qs = 0
+    len_qe, len_qc, len_qs = len(q_ev_end), len(q_ce_end), len(q_start)
+
+    def _query(j: int, sign: float) -> None:
+        r = ranks1[j]
+        lt = _bit_prefix(r - 1)
+        le = _bit_prefix(r)
+        eq = le - lt
+        gt = tot_ev_w - le
+        gj = orig_list[j]
+        inf[gj, 0] += sign * gt
+        inf[gj, 1] += sign * lt
+        inf[gj, 2] += sign * eq
+
+    while pe < n_ev or p_qe < len_qe or p_qc < len_qc or p_qs < len_qs:
+        t_cur = float("inf")
+        if pe < n_ev:
+            t_cur = min(t_cur, te_list[ev_ord_asc[pe]])
+        if p_qe < len_qe:
+            t_cur = min(t_cur, te_list[q_ev_end[p_qe]])
+        if p_qc < len_qc:
+            t_cur = min(t_cur, te_list[q_ce_end[p_qc]])
+        if p_qs < len_qs:
+            t_cur = min(t_cur, ts_list[q_start[p_qs]])
+
+        while p_qe < len_qe and te_list[q_ev_end[p_qe]] == t_cur:
+            _query(q_ev_end[p_qe], 1.0)
+            p_qe += 1
+        while pe < n_ev and te_list[ev_ord_asc[pe]] == t_cur:
+            i = ev_ord_asc[pe]
+            wi = w_list[i]
+            _bit_add(ranks1[i], wi)
+            tot_ev_w += wi
+            pe += 1
+        while p_qc < len_qc and te_list[q_ce_end[p_qc]] == t_cur:
+            _query(q_ce_end[p_qc], 1.0)
+            p_qc += 1
+        while p_qs < len_qs and ts_list[q_start[p_qs]] == t_cur:
+            _query(q_start[p_qs], -1.0)
+            p_qs += 1
+
+    return tot_c, tot_d, tot_tx
 
 
 def _compute_concordance(
@@ -1872,158 +2409,24 @@ def _compute_concordance(
     ev_bool = event.astype(bool)
 
     for s in np.unique(strata_idx):
-        s_idx = np.where(strata_idx == s)[0]
+        s_idx = np.flatnonzero(strata_idx == s)
         if len(s_idx) < 2:
             continue
-        ts_s = t_start[s_idx]
-        te_s = t_end[s_idx]
         ev_s = ev_bool[s_idx]
+        if not np.any(ev_s):
+            continue
+        te_s = t_end[s_idx]
         eta_s = eta[s_idx]
         w_s = weights[s_idx]
 
-        ev_local = np.where(ev_s)[0]
-        if len(ev_local) == 0:
-            continue
-
-        # Compress risk scores to ranks 1..M for O(n log n) Fenwick tree if large, else exact vectorized
-        if len(s_idx) <= 4000:
-            for i in ev_local:
-                ti = te_s[i]
-                ei = eta_s[i]
-                wi = w_s[i]
-                # Comparable j: survives strictly past ti (te_j > ti) OR censored at ti (te_j == ti & !ev_j)
-                if not is_counting:
-                    comp = (te_s > ti) | ((te_s == ti) & (~ev_s))
-                else:
-                    comp = (ts_s < ti) & ((te_s > ti) | ((te_s == ti) & (~ev_s)))
-                if not np.any(comp):
-                    continue
-                j_idx = np.where(comp)[0]
-                ej = eta_s[j_idx]
-                wj = w_s[j_idx]
-                c_mask = ei > ej
-                d_mask = ei < ej
-                t_mask = ei == ej
-
-                wc = float(np.sum(wj[c_mask]))
-                wd = float(np.sum(wj[d_mask]))
-                wt = float(np.sum(wj[t_mask]))
-
-                tot_c += wi * wc
-                tot_d += wi * wd
-                tot_tx += wi * wt
-
-                gi = s_idx[i]
-                inf[gi, 0] += wc
-                inf[gi, 1] += wd
-                inf[gi, 2] += wt
-
-                gj = s_idx[j_idx]
-                if np.any(c_mask):
-                    inf[gj[c_mask], 0] += wi
-                if np.any(d_mask):
-                    inf[gj[d_mask], 1] += wi
-                if np.any(t_mask):
-                    inf[gj[t_mask], 2] += wi
+        if not is_counting:
+            sc, sd, stx = _concordance_stratum_right_censored(te_s, ev_s, eta_s, w_s, s_idx, inf)
         else:
-            # Fast O(n log n) Fenwick-tree concordance for large datasets
-            uniq_eta, ranks = np.unique(eta_s, return_inverse=True)
-            m = len(uniq_eta)
-            ranks1 = ranks + 1  # 1..m
-
-            class _BIT:
-                def __init__(self, sz: int) -> None:
-                    self.sz = sz
-                    self.tree = np.zeros(sz + 2, dtype=np.float64)
-
-                def add(self, idx: int, val: float) -> None:
-                    while idx <= self.sz:
-                        self.tree[idx] += val
-                        idx += idx & -idx
-
-                def prefix(self, idx: int) -> float:
-                    s_v = 0.0
-                    while idx > 0:
-                        s_v += self.tree[idx]
-                        idx -= idx & -idx
-                    return s_v
-
-            # Right-censored exact sweep from largest time down to smallest time
-            order = np.lexsort((ev_s.astype(np.int8), -te_s))
-            bit_w = _BIT(m)
-            # Also track dual BIT for comparator influence via second forward pass
-            total_w_in = 0.0
-            i_ptr = 0
-            while i_ptr < len(order):
-                t_val = te_s[order[i_ptr]]
-                j_ptr = i_ptr
-                while j_ptr < len(order) and te_s[order[j_ptr]] == t_val:
-                    j_ptr += 1
-                block = order[i_ptr:j_ptr]
-                # First add censored at t_val (comparable to events at t_val!)
-                cens_b = block[~ev_s[block]]
-                ev_b = block[ev_s[block]]
-                for loc in cens_b:
-                    bit_w.add(int(ranks1[loc]), float(w_s[loc]))
-                    total_w_in += float(w_s[loc])
-                for loc in ev_b:
-                    r = int(ranks1[loc])
-                    wi = float(w_s[loc])
-                    lt = bit_w.prefix(r - 1)
-                    le = bit_w.prefix(r)
-                    eq = le - lt
-                    gt = total_w_in - le
-                    tot_c += wi * lt
-                    tot_d += wi * gt
-                    tot_tx += wi * eq
-                    gi = s_idx[loc]
-                    inf[gi, 0] += lt
-                    inf[gi, 1] += gt
-                    inf[gi, 2] += eq
-                for loc in ev_b:
-                    bit_w.add(int(ranks1[loc]), float(w_s[loc]))
-                    total_w_in += float(w_s[loc])
-                i_ptr = j_ptr
-
-            # Forward sweep from smallest time up to accumulate comparator influence
-            bit_ev = _BIT(m)
-            tot_ev_w = 0.0
-            order_f = np.lexsort((-ev_s.astype(np.int8), te_s))
-            i_ptr = 0
-            while i_ptr < len(order_f):
-                t_val = te_s[order_f[i_ptr]]
-                j_ptr = i_ptr
-                while j_ptr < len(order_f) and te_s[order_f[j_ptr]] == t_val:
-                    j_ptr += 1
-                block = order_f[i_ptr:j_ptr]
-                ev_b = block[ev_s[block]]
-                cens_b = block[~ev_s[block]]
-                # Events strictly before t_val are comparable to events at t_val
-                for loc in ev_b:
-                    r = int(ranks1[loc])
-                    lt = bit_ev.prefix(r - 1)
-                    le = bit_ev.prefix(r)
-                    eq = le - lt
-                    gt = tot_ev_w - le
-                    gj = s_idx[loc]
-                    inf[gj, 0] += gt  # event had higher risk than j
-                    inf[gj, 1] += lt
-                    inf[gj, 2] += eq
-                # Add events at t_val before querying censored at t_val
-                for loc in ev_b:
-                    bit_ev.add(int(ranks1[loc]), float(w_s[loc]))
-                    tot_ev_w += float(w_s[loc])
-                for loc in cens_b:
-                    r = int(ranks1[loc])
-                    lt = bit_ev.prefix(r - 1)
-                    le = bit_ev.prefix(r)
-                    eq = le - lt
-                    gt = tot_ev_w - le
-                    gj = s_idx[loc]
-                    inf[gj, 0] += gt
-                    inf[gj, 1] += lt
-                    inf[gj, 2] += eq
-                i_ptr = j_ptr
+            ts_s = t_start[s_idx]
+            sc, sd, stx = _concordance_stratum_counting(ts_s, te_s, ev_s, eta_s, w_s, s_idx, inf)
+        tot_c += sc
+        tot_d += sd
+        tot_tx += stx
 
     npair = tot_c + tot_d + tot_tx
     if npair <= 0.0:
@@ -2149,93 +2552,188 @@ def _compute_cox_zph(
     imat_bt = np.zeros((p, p), dtype=np.float64)
     imat_tt = np.zeros((p, p), dtype=np.float64)
 
-    schoen_rows: list[np.ndarray] = []
-    ev_x_vals: list[float] = []
-    ev_times_out: list[float] = []
+    schoen_blocks: list[np.ndarray] = []
+    ev_x_blocks: list[np.ndarray] = []
+    ev_t_blocks: list[np.ndarray] = []
     used_rows: list[np.ndarray] = []
     ev_group_counts: list[int] = []
 
     use_efron = method == "efron"
 
     for st in strata_data:
-        groups = st["groups"]
-        if not groups:
+        ev_times = st["ev_times"]
+        n_k = len(ev_times)
+        if n_k == 0:
             continue
         idx_ord = st["idx_ord"]
         w_ord = st["w_ord"]
+        ev_pos = st["ev_pos"]
+        d_start = st["d_start"]
+        d_end = st["d_end"]
+        m_k = st["m_k"]
+        w_d = st["w_d"]
+        tied_idx = st["tied_idx"]
+
+        n_s = len(idx_ord)
         r_s = risk[idx_ord]
         wr_s = w_ord * r_s
-        x_s = X[idx_ord]
+        # Shift X by stratum mean: both Schoenfeld residuals (x - xb) and Cov(X) are strictly translation-invariant
+        x_raw = X[idx_ord]
+        xc_s = x_raw - np.mean(x_raw, axis=0, keepdims=True)
         g_s = gtime[idx_ord]
         tt_s = ttimes[idx_ord]
+        g_k = g_s[d_start]
+        tt_k = tt_s[d_start]
 
         if not is_counting:
-            S0_rev = np.cumsum(wr_s[::-1])[::-1]
-            S1_rev = np.cumsum((wr_s[:, None] * x_s)[::-1], axis=0)[::-1]
-            S2_rev = np.cumsum((wr_s[:, None, None] * (x_s[:, :, None] * x_s[:, None, :]))[::-1], axis=0)[::-1]
+            S0_k = np.cumsum(wr_s[::-1])[::-1][d_start]
+            S1_k = np.cumsum((wr_s[:, None] * xc_s)[::-1], axis=0)[::-1][d_start]
+            S2d_k = np.cumsum((wr_s[:, None] * (xc_s ** 2))[::-1], axis=0)[::-1][d_start]
+            S2_k = None
         else:
-            S0_rev = S1_rev = S2_rev = None
+            assert st["enter_k"] is not None and st["exit_k"] is not None
+            S0_k, S1_k, S2_k = _counting_risk_sums(
+                st["enter_k"],
+                st["exit_k"],
+                n_k,
+                wr_s,
+                xc_s,
+                need_s2=True,
+                ts_ord=st["ts_ord"],
+                te_ord=st["te_ord"],
+                ev_times=ev_times,
+            )
+            assert S1_k is not None and S2_k is not None
+            S2d_k = np.diagonal(S2_k, axis1=1, axis2=2)
 
-        s_used = np.zeros(p, dtype=np.float64)
-        s_n_ev = 0
+        A0 = np.maximum(S0_k, 1e-300)
+        xb_avg = S1_k / A0[:, None]
+        v_diag = S2d_k / A0[:, None] - xb_avg ** 2
 
-        for grp in groups:
-            d_loc = grp["d_local"]
-            m_k = grp["m_k"]
-            w_d = grp["w_d"]
-            gk = float(g_s[d_loc[0]])
-            ttk = float(tt_s[d_loc[0]])
-
+        has_efron_ties = use_efron and len(tied_idx) > 0
+        if not has_efron_ties:
+            wg = w_d * g_k
+            wgg = wg * g_k
+            inv_A0 = 1.0 / A0
+            imat_bb -= (xb_avg * w_d[:, None]).T @ xb_avg
+            imat_bt -= (xb_avg * wg[:, None]).T @ xb_avg
+            imat_tt -= (xb_avg * wgg[:, None]).T @ xb_avg
             if not is_counting:
-                assert S0_rev is not None and S1_rev is not None and S2_rev is not None
-                fr = grp["first_risk"]
-                S0 = float(S0_rev[fr])
-                S1 = S1_rev[fr]
-                S2 = S2_rev[fr]
+                c_bb = np.zeros(n_s, dtype=np.float64)
+                c_bt = np.zeros(n_s, dtype=np.float64)
+                c_tt = np.zeros(n_s, dtype=np.float64)
+                c_bb[d_start] = w_d * inv_A0
+                c_bt[d_start] = wg * inv_A0
+                c_tt[d_start] = wgg * inv_A0
+                C_bb = np.cumsum(c_bb)
+                C_bt = np.cumsum(c_bt)
+                C_tt = np.cumsum(c_tt)
+                imat_bb += (xc_s * (C_bb * wr_s)[:, None]).T @ xc_s
+                imat_bt += (xc_s * (C_bt * wr_s)[:, None]).T @ xc_s
+                imat_tt += (xc_s * (C_tt * wr_s)[:, None]).T @ xc_s
             else:
-                rl = grp["risk_local"]
-                wr_r = wr_s[rl]
-                x_r = x_s[rl]
-                S0 = float(np.sum(wr_r))
-                S1 = wr_r @ x_r
-                S2 = (x_r * wr_r[:, None]).T @ x_r
+                assert S2_k is not None
+                imat_bb += np.tensordot(w_d * inv_A0, S2_k, axes=([0], [0]))
+                imat_bt += np.tensordot(wg * inv_A0, S2_k, axes=([0], [0]))
+                imat_tt += np.tensordot(wgg * inv_A0, S2_k, axes=([0], [0]))
+        else:
+            untied = m_k == 1
+            if not is_counting:
+                c_bb = np.zeros(n_s, dtype=np.float64)
+                c_bt = np.zeros(n_s, dtype=np.float64)
+                c_tt = np.zeros(n_s, dtype=np.float64)
+                cd_bb = np.zeros(n_s, dtype=np.float64)
+                cd_bt = np.zeros(n_s, dtype=np.float64)
+                cd_tt = np.zeros(n_s, dtype=np.float64)
+            else:
+                c_bb = c_bt = c_tt = cd_bb = cd_bt = cd_tt = None
 
-            if use_efron and m_k > 1:
-                wr_d = wr_s[d_loc]
-                x_d = x_s[d_loc]
+            if np.any(untied):
+                w_u = w_d[untied]
+                g_u = g_k[untied]
+                wg_u = w_u * g_u
+                wgg_u = wg_u * g_u
+                inv_A0_u = 1.0 / A0[untied]
+                xb_u = xb_avg[untied]
+                imat_bb -= (xb_u * w_u[:, None]).T @ xb_u
+                imat_bt -= (xb_u * wg_u[:, None]).T @ xb_u
+                imat_tt -= (xb_u * wgg_u[:, None]).T @ xb_u
+                if not is_counting:
+                    assert c_bb is not None and c_bt is not None and c_tt is not None
+                    ds_u = d_start[untied]
+                    c_bb[ds_u] = w_u * inv_A0_u
+                    c_bt[ds_u] = wg_u * inv_A0_u
+                    c_tt[ds_u] = wgg_u * inv_A0_u
+                else:
+                    assert S2_k is not None
+                    S2_u = S2_k[untied]
+                    imat_bb += np.tensordot(w_u * inv_A0_u, S2_u, axes=([0], [0]))
+                    imat_bt += np.tensordot(wg_u * inv_A0_u, S2_u, axes=([0], [0]))
+                    imat_tt += np.tensordot(wgg_u * inv_A0_u, S2_u, axes=([0], [0]))
+
+            for k in tied_idx:
+                ds_k = int(d_start[k])
+                de_k = int(d_end[k])
+                mk = int(m_k[k])
+                wr_d = wr_s[ds_k:de_k]
+                x_d = xc_s[ds_k:de_k]
                 D0 = float(np.sum(wr_d))
                 D1 = wr_d @ x_d
-                D2 = (x_d * wr_d[:, None]).T @ x_d
-                xb_avg = np.zeros(p, dtype=np.float64)
-                V_avg = np.zeros((p, p), dtype=np.float64)
-                for j in range(m_k):
-                    frac = j / m_k
-                    A0 = max(S0 - frac * D0, 1e-300)
-                    A1 = S1 - frac * D1
-                    A2 = S2 - frac * D2
-                    xb = A1 / A0
-                    xb_avg += xb / m_k
-                    V_avg += (A2 / A0 - np.outer(xb, xb)) / m_k
-            else:
-                A0 = max(S0, 1e-300)
-                xb_avg = S1 / A0
-                V_avg = S2 / A0 - np.outer(xb_avg, xb_avg)
+                D2d = wr_d @ (x_d ** 2)
+                fracs = np.arange(mk, dtype=np.float64) / mk
+                A0_j = np.maximum(S0_k[k] - fracs * D0, 1e-300)
+                xb_j = (S1_k[k][None, :] - fracs[:, None] * D1[None, :]) / A0_j[:, None]
+                xb_avg[k] = np.mean(xb_j, axis=0)
+                v_diag[k] = np.mean(
+                    (S2d_k[k][None, :] - fracs[:, None] * D2d[None, :]) / A0_j[:, None] - xb_j ** 2,
+                    axis=0,
+                )
+                w_step = float(w_d[k]) / mk
+                gk_val = float(g_k[k])
+                wg_step = w_step * gk_val
+                wgg_step = wg_step * gk_val
+                xb_out = xb_j.T @ xb_j
+                imat_bb -= w_step * xb_out
+                imat_bt -= wg_step * xb_out
+                imat_tt -= wgg_step * xb_out
+                sum_inv = float(np.sum(1.0 / A0_j))
+                sum_f_inv = float(np.sum(fracs / A0_j))
+                if not is_counting:
+                    assert c_bb is not None and c_bt is not None and c_tt is not None
+                    assert cd_bb is not None and cd_bt is not None and cd_tt is not None
+                    c_bb[ds_k] += w_step * sum_inv
+                    c_bt[ds_k] += wg_step * sum_inv
+                    c_tt[ds_k] += wgg_step * sum_inv
+                    cd_bb[ds_k:de_k] += w_step * sum_f_inv
+                    cd_bt[ds_k:de_k] += wg_step * sum_f_inv
+                    cd_tt[ds_k:de_k] += wgg_step * sum_f_inv
+                else:
+                    assert S2_k is not None
+                    D2 = (x_d * wr_d[:, None]).T @ x_d
+                    comb = sum_inv * S2_k[k] - sum_f_inv * D2
+                    imat_bb += w_step * comb
+                    imat_bt += wg_step * comb
+                    imat_tt += wgg_step * comb
 
-            for loc in d_loc:
-                sr = x_s[loc] - xb_avg
-                schoen_rows.append(sr)
-                ev_x_vals.append(ttk)
-                ev_times_out.append(grp["time"])
-                u_theta += w_ord[loc] * gk * sr
-                s_n_ev += 1
+            if not is_counting:
+                assert c_bb is not None and c_bt is not None and c_tt is not None
+                assert cd_bb is not None and cd_bt is not None and cd_tt is not None
+                C_bb = np.cumsum(c_bb) - cd_bb
+                C_bt = np.cumsum(c_bt) - cd_bt
+                C_tt = np.cumsum(c_tt) - cd_tt
+                imat_bb += (xc_s * (C_bb * wr_s)[:, None]).T @ xc_s
+                imat_bt += (xc_s * (C_bt * wr_s)[:, None]).T @ xc_s
+                imat_tt += (xc_s * (C_tt * wr_s)[:, None]).T @ xc_s
 
-            imat_bb += w_d * V_avg
-            imat_bt += w_d * gk * V_avg
-            imat_tt += w_d * (gk ** 2) * V_avg
-            s_used += np.where(np.diag(V_avg) > 1e-14, w_d, 0.0)
+        sr_s = xc_s[ev_pos] - np.repeat(xb_avg, m_k, axis=0)
+        u_theta += (w_ord[ev_pos] * g_s[ev_pos]) @ sr_s
+        s_used = np.sum(np.where(v_diag > 1e-14, w_d[:, None], 0.0), axis=0)
 
+        schoen_blocks.append(sr_s)
+        ev_x_blocks.append(np.repeat(tt_k, m_k))
+        ev_t_blocks.append(np.repeat(ev_times, m_k))
         used_rows.append(s_used)
-        ev_group_counts.append(s_n_ev)
+        ev_group_counts.append(len(ev_pos))
 
     imatr = np.block([[imat_bb, imat_bt], [imat_bt.T, imat_tt]])
     u0 = np.zeros(p, dtype=np.float64)
@@ -2269,7 +2767,7 @@ def _compute_cox_zph(
         wtmat += np.minimum.outer(row_u, row_u)
     vmean = imat_bb / np.where(wtmat == 0.0, 1.0, wtmat)
 
-    sresid = np.vstack(schoen_rows) if schoen_rows else np.zeros((0, p), dtype=np.float64)
+    sresid = np.vstack(schoen_blocks) if schoen_blocks else np.zeros((0, p), dtype=np.float64)
     n_term = len(asgn)
     if test_terms and any(len(jj) > 1 for jj in asgn):
         T_mat = np.zeros((p, n_term), dtype=np.float64)
@@ -2303,8 +2801,8 @@ def _compute_cox_zph(
 
     # Fit smooth natural spline curve & +-2 SE band for each term/column
     plot_items: list[dict[str, Any]] = []
-    xx = np.array(ev_x_vals, dtype=np.float64)
-    tt_ev = np.array(ev_times_out, dtype=np.float64)
+    xx = np.concatenate(ev_x_blocks) if ev_x_blocks else np.empty(0, dtype=np.float64)
+    tt_ev = np.concatenate(ev_t_blocks) if ev_t_blocks else np.empty(0, dtype=np.float64)
 
     for ii, tname in enumerate(t_labels):
         yy = scaled[:, ii]
@@ -2367,58 +2865,70 @@ def _compute_cox_survfit(
         wr_s = w_ord * r_s
         x_s = X_act[idx_ord]
 
-        uniq_t = np.unique(te_ord)
-        uniq_t.sort()
+        # te_ord is already sorted ascending by (t_end, -event)
+        uniq_t, first_idx, inv = np.unique(te_ord, return_index=True, return_inverse=True)
         n_t = len(uniq_t)
-        n_risk = np.zeros(n_t, dtype=np.float64)
-        n_event = np.zeros(n_t, dtype=np.float64)
-        n_censor = np.zeros(n_t, dtype=np.float64)
-        haz = np.zeros(n_t, dtype=np.float64)
-        var_haz_base = np.zeros(n_t, dtype=np.float64)
-        xbar_haz = np.zeros((n_t, p), dtype=np.float64)
+        n_event = np.bincount(inv, weights=w_ord * ev_ord, minlength=n_t).astype(np.float64)
+        n_censor = np.bincount(inv, weights=w_ord * (~ev_ord), minlength=n_t).astype(np.float64)
+        m_k_all = np.bincount(inv, weights=ev_ord.astype(np.int64), minlength=n_t).astype(np.int64)
 
-        for i_t, tk in enumerate(uniq_t):
-            if not is_counting:
-                at_risk = te_ord >= tk
+        if not is_counting:
+            n_risk = np.cumsum(w_ord[::-1])[::-1][first_idx]
+            S0_all = np.cumsum(wr_s[::-1])[::-1][first_idx]
+            S1_all = np.cumsum((wr_s[:, None] * x_s)[::-1], axis=0)[::-1][first_idx] if p > 0 else None
+        else:
+            enter_u = np.searchsorted(uniq_t, ts_ord, side="right")
+            exit_u = inv + 1
+            valid_u = enter_u < exit_u
+            if np.any(valid_u):
+                n_risk = np.maximum(
+                    np.cumsum(np.bincount(enter_u[valid_u], weights=w_ord[valid_u], minlength=n_t + 1)[:n_t])
+                    - np.cumsum(np.bincount(exit_u[valid_u], weights=w_ord[valid_u], minlength=n_t + 1)[:n_t]),
+                    0.0,
+                )
             else:
-                at_risk = (ts_ord < tk) & (te_ord >= tk)
-            n_risk[i_t] = float(np.sum(w_ord[at_risk]))
-            at_tk = te_ord == tk
-            d_mask = at_tk & ev_ord
-            c_mask = at_tk & (~ev_ord)
-            w_d = float(np.sum(w_ord[d_mask]))
-            n_event[i_t] = w_d
-            n_censor[i_t] = float(np.sum(w_ord[c_mask]))
-            if w_d <= 0.0:
-                continue
+                n_risk = np.zeros(n_t, dtype=np.float64)
+            S0_all, S1_all, _ = _counting_risk_sums(
+                enter_u,
+                exit_u,
+                n_t,
+                wr_s,
+                x_s if p > 0 else None,
+                need_s2=False,
+                ts_ord=ts_ord,
+                te_ord=te_ord,
+                ev_times=uniq_t,
+            )
 
-            S0 = float(np.sum(wr_s[at_risk]))
-            S1 = (wr_s[at_risk] @ x_s[at_risk]) if p > 0 else np.zeros(0)
-            m_k = int(np.sum(d_mask))
-            if method == "efron" and m_k > 1:
-                wr_d = wr_s[d_mask]
+        has_ev = n_event > 0.0
+        A0 = np.maximum(S0_all, 1e-300)
+        haz = np.where(has_ev, n_event / A0, 0.0)
+        var_haz_base = np.where(has_ev, n_event / (A0 * A0), 0.0)
+        if p > 0:
+            assert S1_all is not None
+            xbar_haz = np.where(has_ev[:, None], (n_event / (A0 * A0))[:, None] * S1_all, 0.0)
+        else:
+            xbar_haz = np.zeros((n_t, 0), dtype=np.float64)
+
+        if method == "efron":
+            tied_t = np.flatnonzero(m_k_all > 1)
+            for i_t in tied_t:
+                # Events at uniq_t[i_t] occupy contiguous slice [first_idx[i_t], first_idx[i_t] + mk)
+                mk = int(m_k_all[i_t])
+                ds_t = int(first_idx[i_t])
+                de_t = ds_t + mk
+                wr_d = wr_s[ds_t:de_t]
                 D0 = float(np.sum(wr_d))
-                D1 = (wr_d @ x_s[d_mask]) if p > 0 else np.zeros(0)
-                w_step = w_d / m_k
-                h_k = 0.0
-                v_k = 0.0
-                xh_k = np.zeros(p, dtype=np.float64)
-                for j in range(m_k):
-                    frac = j / m_k
-                    A0 = max(S0 - frac * D0, 1e-300)
-                    h_k += w_step / A0
-                    v_k += w_step / (A0 * A0)
-                    if p > 0:
-                        xh_k += (w_step / A0) * ((S1 - frac * D1) / A0)
-                haz[i_t] = h_k
-                var_haz_base[i_t] = v_k
-                xbar_haz[i_t] = xh_k
-            else:
-                A0 = max(S0, 1e-300)
-                haz[i_t] = w_d / A0
-                var_haz_base[i_t] = w_d / (A0 * A0)
+                fracs = np.arange(mk, dtype=np.float64) / mk
+                A0_j = np.maximum(S0_all[i_t] - fracs * D0, 1e-300)
+                w_step = float(n_event[i_t]) / mk
+                haz[i_t] = float(np.sum(w_step / A0_j))
+                var_haz_base[i_t] = float(np.sum(w_step / (A0_j * A0_j)))
                 if p > 0:
-                    xbar_haz[i_t] = (w_d / A0) * (S1 / A0)
+                    assert S1_all is not None
+                    D1 = wr_d @ x_s[ds_t:de_t]
+                    A1_j = S1_all[i_t][None, :] - fracs[:, None] * D1[None, :]
+                    xbar_haz[i_t] = np.sum((w_step / (A0_j * A0_j))[:, None] * A1_j, axis=0)
 
         cumhaz = np.cumsum(haz)
         surv = np.exp(-cumhaz)
@@ -2484,7 +2994,7 @@ def _fit_cox_models_step(
     """Validate dataset, build design matrices, and fit both H0 and H1 Cox PH models."""
     display_map = dict(display_items)
     df_raw = view.to_polars(include_row_id=True)
-    raw_row_ids = [int(r) for r in df_raw["__row_id"].to_list()]
+    raw_row_ids = df_raw["__row_id"].to_numpy(writable=False).astype(np.int64, copy=True)
     n_orig = len(raw_row_ids)
     is_counting = censoring_type == "counting"
 
@@ -2530,14 +3040,22 @@ def _fit_cox_models_step(
     ev_raw = recode_event_indicator(df_raw[event_col], ind_resolved)
     keep_mask &= ~np.isnan(ev_raw)
 
-    kept_indices = np.where(keep_mask)[0].tolist()
-    n_missing = n_orig - len(kept_indices)
-    if len(kept_indices) == 0:
-        raise ValueError("No observations remain after excluding missing values.")
-
-    df = df_raw[kept_indices]
-    kept_row_ids = [raw_row_ids[i] for i in kept_indices]
+    all_kept = bool(np.all(keep_mask))
+    if all_kept:
+        kept_indices = np.arange(n_orig, dtype=np.int64)
+        n_missing = 0
+        df = df_raw
+        kept_row_ids = raw_row_ids
+    else:
+        kept_indices = np.flatnonzero(keep_mask)
+        n_missing = n_orig - len(kept_indices)
+        if len(kept_indices) == 0:
+            raise ValueError("No observations remain after excluding missing values.")
+        df = df_raw[kept_indices.tolist()]
+        kept_row_ids = raw_row_ids[kept_indices]
     n = len(kept_indices)
+    if n == 0:
+        raise ValueError("No observations remain after excluding missing values.")
 
     if is_counting:
         t_start = col_to_float_array(df[start_col], duration_unit=time_unit)
@@ -2584,15 +3102,7 @@ def _fit_cox_models_step(
 
     has_frailty = bool(frailty_col)
     if has_frailty:
-        f_lvls_all = jasp.factor_levels(df[frailty_col])
-        f_raw = ["" if v is None else str(v) for v in col_to_str_list(df[frailty_col])]
-        present = set(f_raw)
-        frail_levels = [lv for lv in f_lvls_all if lv in present]
-        for v in f_raw:
-            if v not in frail_levels:
-                frail_levels.append(v)
-        f_map = {lv: i for i, lv in enumerate(frail_levels)}
-        frail_idx = np.array([f_map[v] for v in f_raw], dtype=np.int64)
+        frail_idx, frail_levels = factor_codes_and_levels(df[frailty_col])
         if len(frail_levels) < 2:
             raise ValueError("Frailty variable must have at least 2 levels.")
     else:
@@ -3582,7 +4092,7 @@ def semi_parametric_survival_analysis(
             vals = res_obj["values"]
             row_idx = res_obj["row_indices"]
             kept_rids = cox_res["kept_row_ids"]
-            plot_rids = [kept_rids[int(i)] for i in row_idx]
+            plot_rids = kept_rids[row_idx].tolist() if isinstance(kept_rids, np.ndarray) else [int(kept_rids[int(i)]) for i in row_idx]
 
             if is_mart_dev and opts.residual_plot_vs_time:
                 x_time = cox_res["t_end"][row_idx]

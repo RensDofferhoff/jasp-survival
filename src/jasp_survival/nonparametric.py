@@ -20,6 +20,7 @@ from ._common import (
     col_to_float_array,
     col_to_str_list,
     decode_col,
+    factor_codes_and_levels,
     format_time_label,
     is_whole_number,
     kaplan_meier_fit,
@@ -181,38 +182,53 @@ def _build_strata_groups(
     if not strata_cols:
         return np.zeros(n, dtype=np.int64), []
 
+    per_col_codes: list[np.ndarray] = []
     per_col_levels: list[list[str]] = []
-    per_col_vals: list[list[str]] = []
     for col in strata_cols:
-        series = df[col]
-        levels = jasp.factor_levels(series)
-        raw = col_to_str_list(series)
-        vals = ["" if v is None else str(v) for v in raw]
-        # Drop unused levels while preserving factor_levels order
-        present = set(vals)
-        ordered = [lv for lv in levels if lv in present]
-        for v in vals:
-            if v not in present:
-                continue
-            if v not in ordered:
-                ordered.append(v)
+        codes, ordered = factor_codes_and_levels(df[col])
+        per_col_codes.append(codes)
         per_col_levels.append(ordered)
-        per_col_vals.append(vals)
 
-    # Order observed combinations by lexicographic factor-level index (matching R's survfit ~ s1 + s2)
-    level_rank = [{lv: idx for idx, lv in enumerate(lvls)} for lvls in per_col_levels]
-    combos = [tuple(per_col_vals[j][i] for j in range(len(strata_cols))) for i in range(n)]
-    unique_combos = sorted(
-        set(combos),
-        key=lambda c: tuple(level_rank[j].get(c[j], len(per_col_levels[j])) for j in range(len(strata_cols))),
-    )
-    combo_to_idx = {c: idx for idx, c in enumerate(unique_combos)}
-    strata_idx = np.array([combo_to_idx[c] for c in combos], dtype=np.int64)
+    if len(strata_cols) == 1:
+        disp = strata_display_names[0]
+        labels = [f"{disp}={val}" for val in per_col_levels[0]]
+        return per_col_codes[0], labels
+
+    # Multi-column lexicographic factor-level order (matching R's survfit ~ s1 + s2)
+    radices = [max(1, len(lvls)) for lvls in per_col_levels]
+    # Check if composite key fits safely in int64
+    total_card = 1
+    fits_int64 = True
+    for r in radices:
+        total_card *= r
+        if total_card > (1 << 60):
+            fits_int64 = False
+            break
+
+    if fits_int64:
+        key = np.zeros(n, dtype=np.int64)
+        for codes, r in zip(per_col_codes, radices):
+            key = key * r + codes
+        uniq_keys, strata_idx = np.unique(key, return_inverse=True)
+        labels: list[str] = []
+        for uk in uniq_keys.tolist():
+            rem = int(uk)
+            parts: list[str] = [""] * len(strata_cols)
+            for j in range(len(strata_cols) - 1, -1, -1):
+                r = radices[j]
+                rem, digit = divmod(rem, r)
+                parts[j] = f"{strata_display_names[j]}={per_col_levels[j][digit]}"
+            labels.append(", ".join(parts))
+        return strata_idx.astype(np.int64, copy=False), labels
+
+    # Fallback for huge multi-column cardinality (> 2^60 theoretical combinations)
+    code_mat = np.column_stack(per_col_codes)
+    uniq_rows, strata_idx = np.unique(code_mat, axis=0, return_inverse=True)
     labels = [
-        ", ".join(f"{disp}={val}" for disp, val in zip(strata_display_names, combo))
-        for combo in unique_combos
+        ", ".join(f"{disp}={per_col_levels[j][int(row[j])]}" for j, disp in enumerate(strata_display_names))
+        for row in uniq_rows
     ]
-    return strata_idx, labels
+    return strata_idx.astype(np.int64, copy=False), labels
 
 
 def _survdiff_fleming_harrington(
@@ -223,41 +239,108 @@ def _survdiff_fleming_harrington(
     weights: np.ndarray,
     rho: float,
 ) -> dict[str, Any]:
-    """Exact R `survival::survdiff` Mantel-Haenszel / Fleming-Harrington G^rho test."""
+    """Exact R `survival::survdiff` Mantel-Haenszel / Fleming-Harrington G^rho test (O(N log N))."""
     if n_groups < 2:
         raise ValueError("There is only 1 stratum; at least 2 strata are required for group comparisons.")
 
+    t = np.asarray(time, dtype=np.float64)
     ev_bool = np.asarray(event, dtype=bool)
     w = np.asarray(weights, dtype=np.float64)
-    ev_times = np.unique(time[ev_bool])
-    ev_times.sort()
+    g_idx = np.asarray(group_idx, dtype=np.int64)
 
     obs = np.zeros(n_groups, dtype=np.float64)
     exp = np.zeros(n_groups, dtype=np.float64)
     var = np.zeros((n_groups, n_groups), dtype=np.float64)
 
-    km_left = 1.0
-    for tk in ev_times:
-        at_risk = time >= tk
-        at_ev = (time == tk) & ev_bool
-        n_total = float(np.sum(w[at_risk]))
-        d_total = float(np.sum(w[at_ev]))
-        if n_total <= 0.0 or d_total <= 0.0:
-            continue
+    if len(t) > 0 and np.any(ev_bool):
+        uniq_t, inv = np.unique(t, return_inverse=True)
+        n_t = len(uniq_t)
 
-        wt = 1.0 if rho == 0.0 else (km_left ** rho)
-        km_left *= max(0.0, (n_total - d_total) / n_total)
+        if n_t * n_groups <= 8_000_000:
+            # Fully vectorized BLAS path: O(N log N + K * G^2), zero Python loops
+            flat_idx = inv * n_groups + g_idx
+            tot_mat = np.bincount(flat_idx, weights=w, minlength=n_t * n_groups).reshape(n_t, n_groups)
+            d_mat = np.bincount(
+                flat_idx[ev_bool], weights=w[ev_bool], minlength=n_t * n_groups
+            ).reshape(n_t, n_groups)
+            n_mat = np.cumsum(tot_mat[::-1, :], axis=0)[::-1, :]
 
-        n_g = np.bincount(group_idx[at_risk], weights=w[at_risk], minlength=n_groups).astype(np.float64)
-        d_g = np.bincount(group_idx[at_ev], weights=w[at_ev], minlength=n_groups).astype(np.float64)
+            d_total = d_mat.sum(axis=1)
+            n_total = n_mat.sum(axis=1)
+            active_k = (n_total > 0.0) & (d_total > 0.0)
+            if np.any(active_k):
+                D = d_mat[active_k]
+                N_g = n_mat[active_k]
+                dt = d_total[active_k]
+                nt = n_total[active_k]
+                if rho == 0.0:
+                    wt = np.ones(len(nt), dtype=np.float64)
+                else:
+                    factors = np.maximum(0.0, (nt - dt) / nt)
+                    km_after = np.cumprod(factors)
+                    km_left = np.empty_like(km_after)
+                    km_left[0] = 1.0
+                    km_left[1:] = km_after[:-1]
+                    wt = km_left ** rho
 
-        obs += wt * d_g
-        exp += wt * d_total * (n_g / n_total)
-
-        if n_total > 1.0:
-            vf = (wt ** 2) * d_total * (n_total - d_total) / (n_total - 1.0)
-            p = n_g / n_total
-            var += vf * (np.diag(p) - np.outer(p, p))
+                P = N_g / nt[:, None]
+                obs = wt @ D
+                exp = (wt * dt) @ P
+                gt1 = nt > 1.0
+                vf = np.where(gt1, (wt ** 2) * dt * (nt - dt) / np.where(gt1, nt - 1.0, 1.0), 0.0)
+                var = np.diag(vf @ P) - (P * vf[:, None]).T @ P
+        else:
+            # Memory-safe O(N log N) incremental-decrement sweep with chunked BLAS when n_t * n_groups is huge
+            order = np.argsort(t, kind="mergesort")
+            t_ord = t[order]
+            ev_ord = ev_bool[order]
+            w_ord = w[order]
+            g_ord = g_idx[order]
+            n_g = np.bincount(g_ord, weights=w_ord, minlength=n_groups).astype(np.float64)
+            n_total = float(np.sum(n_g))
+            km_left = 1.0
+            diag_acc = np.zeros(n_groups, dtype=np.float64)
+            chunk_sz = 256
+            p_buf = np.empty((chunk_sz, n_groups), dtype=np.float64)
+            vf_buf = np.empty(chunk_sz, dtype=np.float64)
+            buf_len = 0
+            i_ptr = 0
+            n_len = len(t_ord)
+            while i_ptr < n_len:
+                tk = t_ord[i_ptr]
+                j_ptr = i_ptr + 1
+                while j_ptr < n_len and t_ord[j_ptr] == tk:
+                    j_ptr += 1
+                ev_sl = ev_ord[i_ptr:j_ptr]
+                if np.any(ev_sl):
+                    w_sl = w_ord[i_ptr:j_ptr]
+                    g_sl = g_ord[i_ptr:j_ptr]
+                    d_w = w_sl[ev_sl]
+                    d_total = float(np.sum(d_w))
+                    if n_total > 0.0 and d_total > 0.0:
+                        wt_val = 1.0 if rho == 0.0 else (km_left ** rho)
+                        km_left *= max(0.0, (n_total - d_total) / n_total)
+                        d_g = np.bincount(g_sl[ev_sl], weights=d_w, minlength=n_groups).astype(np.float64)
+                        p_vec = n_g / n_total
+                        obs += wt_val * d_g
+                        exp += wt_val * d_total * p_vec
+                        if n_total > 1.0:
+                            vf_val = (wt_val ** 2) * d_total * (n_total - d_total) / (n_total - 1.0)
+                            diag_acc += vf_val * p_vec
+                            p_buf[buf_len] = p_vec
+                            vf_buf[buf_len] = vf_val
+                            buf_len += 1
+                            if buf_len == chunk_sz:
+                                var -= (p_buf * vf_buf[:, None]).T @ p_buf
+                                buf_len = 0
+                # Decrement all observations leaving at tk
+                np.subtract.at(n_g, g_ord[i_ptr:j_ptr], w_ord[i_ptr:j_ptr])
+                n_total = float(np.sum(n_g))
+                i_ptr = j_ptr
+            if buf_len > 0:
+                pb = p_buf[:buf_len]
+                var -= (pb * vf_buf[:buf_len, None]).T @ pb
+            var[np.arange(n_groups), np.arange(n_groups)] += diag_acc
 
     active = exp > 0.0
     n_active = int(np.sum(active))
@@ -283,32 +366,48 @@ def _evaluate_km_at_times(
     raw_weights: np.ndarray,
     eval_times: np.ndarray,
 ) -> list[dict[str, Any]]:
-    """Exact R `summary(survfit, times = eval_times)` evaluation (extend = FALSE)."""
-    if len(raw_time) == 0:
+    """Exact R `summary(survfit, times = eval_times)` evaluation (extend = FALSE, O((N+M) log N))."""
+    if len(raw_time) == 0 or len(eval_times) == 0:
         return []
     max_t = float(np.max(raw_time))
+    valid_eval = np.asarray(eval_times, dtype=np.float64)
+    valid_eval = valid_eval[valid_eval <= max_t + 1e-12]
+    if len(valid_eval) == 0:
+        return []
+
     km_t = km["time"]
     km_surv = km["surv"]
     km_se = _km_std_err_r_parity(km)
     km_lo = km["lower"]
     km_hi = km["upper"]
-    ev_bool = raw_event.astype(bool)
+
+    # Sort raw observations once for O(log N) risk-set & interval-event lookups
+    order = np.argsort(raw_time, kind="mergesort")
+    t_s = raw_time[order]
+    w_s = raw_weights[order]
+    ev_w_s = w_s * raw_event[order].astype(bool)
+
+    w_suffix = np.empty(len(w_s) + 1, dtype=np.float64)
+    w_suffix[:-1] = np.cumsum(w_s[::-1])[::-1]
+    w_suffix[-1] = 0.0
+
+    ev_prefix = np.empty(len(ev_w_s) + 1, dtype=np.float64)
+    ev_prefix[0] = 0.0
+    np.cumsum(ev_w_s, out=ev_prefix[1:])
+
+    risk_pos = np.searchsorted(t_s, valid_eval, side="left")
+    at_risk_arr = np.rint(w_suffix[risk_pos]).astype(np.int64)
+
+    ev_pos = np.searchsorted(t_s, valid_eval, side="right")
+    cum_ev = ev_prefix[ev_pos]
+    prev_cum_ev = np.concatenate([[0.0], cum_ev[:-1]])
+    events_arr = np.rint(cum_ev - prev_cum_ev).astype(np.int64)
+
+    idx_arr = np.searchsorted(km_t, valid_eval, side="right") - 1
 
     rows: list[dict[str, Any]] = []
-    prev_t = -float("inf")
-    for tk in eval_times:
-        tk_f = float(tk)
-        if tk_f > max_t + 1e-12:
-            continue
-        at_risk = int(round(float(np.sum(raw_weights[raw_time >= tk_f]))))
-        if prev_t == -float("inf"):
-            in_int = ev_bool & (raw_time <= tk_f)
-        else:
-            in_int = ev_bool & (raw_time > prev_t) & (raw_time <= tk_f)
-        events = int(round(float(np.sum(raw_weights[in_int]))))
-        prev_t = tk_f
-
-        idx = int(np.searchsorted(km_t, tk_f, side="right")) - 1
+    for k in range(len(valid_eval)):
+        idx = int(idx_arr[k])
         if idx < 0:
             s_val, se_val, lo_val, hi_val = 1.0, 0.0, 1.0, 1.0
         else:
@@ -316,12 +415,11 @@ def _evaluate_km_at_times(
             se_val = float(km_se[idx])  # preserve NaN if terminal surv==0!
             lo_val = safe_float(km_lo[idx])
             hi_val = safe_float(km_hi[idx])
-
         rows.append(
             {
-                "time": tk_f,
-                "atRisk": at_risk,
-                "events": events,
+                "time": float(valid_eval[k]),
+                "atRisk": int(at_risk_arr[k]),
+                "events": int(events_arr[k]),
                 "survival": s_val,
                 "standardError": se_val,
                 "lowerCI": lo_val,
@@ -626,14 +724,17 @@ def build_survival_plot(
     time_tt_title = format_time_label("Time", time_unit)
     cens_tt_title = format_time_label("Censored Time", time_unit)
 
-    step_rows: list[dict[str, Any]] = []
-    ci_rows: list[dict[str, Any]] = []
-    censor_rows: list[dict[str, Any]] = []
+    step_t_parts: list[np.ndarray] = []
+    step_y_parts: list[np.ndarray] = []
+    step_s_parts: list[pl.Series] = []
+    ci_t_parts: list[np.ndarray] = []
+    ci_lo_parts: list[np.ndarray] = []
+    ci_hi_parts: list[np.ndarray] = []
+    ci_s_parts: list[pl.Series] = []
+    cens_t_parts: list[np.ndarray] = []
+    cens_y_parts: list[np.ndarray] = []
+    cens_s_parts: list[pl.Series] = []
     quantile_drop_rows: list[dict[str, Any]] = []
-
-    all_x: list[float] = []
-    all_est_y: list[float] = []
-    all_ci_y: list[float] = []
 
     for c in curves:
         lbl = str(c["label"]) if c.get("label") is not None else "All"
@@ -662,24 +763,32 @@ def build_survival_plot(
             lo_ext = y_lo[valid]
             hi_ext = y_hi[valid]
 
-        for ti, yi, loi, hii in zip(t_ext, y_ext, lo_ext, hi_ext):
-            if not (math.isfinite(float(ti)) and math.isfinite(float(yi))):
-                continue
-            tf, yf = float(ti), float(yi)
-            all_x.append(tf)
-            all_est_y.append(yf)
-            step_rows.append({"time": tf, "y": yf, "strata": lbl})
-            if plot_ci and math.isfinite(float(loi)) and math.isfinite(float(hii)):
-                lof, hif = float(loi), float(hii)
-                all_ci_y.extend([lof, hif])
-                ci_rows.append({"time": tf, "y_lo": lof, "y_hi": hif, "strata": lbl})
+        fin_step = np.isfinite(t_ext) & np.isfinite(y_ext)
+        if np.any(fin_step):
+            t_st = t_ext[fin_step]
+            y_st = y_ext[fin_step]
+            step_t_parts.append(t_st)
+            step_y_parts.append(y_st)
+            step_s_parts.append(pl.repeat(lbl, len(t_st), eager=True))
+
+            if plot_ci:
+                fin_ci = fin_step & np.isfinite(lo_ext) & np.isfinite(hi_ext)
+                if np.any(fin_ci):
+                    t_c = t_ext[fin_ci]
+                    ci_t_parts.append(t_c)
+                    ci_lo_parts.append(lo_ext[fin_ci])
+                    ci_hi_parts.append(hi_ext[fin_ci])
+                    ci_s_parts.append(pl.repeat(lbl, len(t_c), eager=True))
 
         if show_censor_marks and len(nc) == len(t):
-            for ti, yi, nci in zip(t, y, nc):
-                if nci > 0.0 and math.isfinite(float(ti)) and math.isfinite(float(yi)):
-                    if is_cloglog and float(ti) <= 0.0:
-                        continue
-                    censor_rows.append({"time": float(ti), "y": float(yi), "strata": lbl})
+            cmask = (nc > 0.0) & np.isfinite(t) & np.isfinite(y)
+            if is_cloglog:
+                cmask &= t > 0.0
+            if np.any(cmask):
+                t_ce = t[cmask]
+                cens_t_parts.append(t_ce)
+                cens_y_parts.append(y[cmask])
+                cens_s_parts.append(pl.repeat(lbl, len(t_ce), eager=True))
 
         if plot_add_quantile and 0.0 < plot_add_quantile_value < 1.0:
             q_time = _km_quantile(s, t, 1.0 - plot_add_quantile_value)
@@ -690,7 +799,7 @@ def build_survival_plot(
         plot_type, np.array([0.5]), np.array([0.4]), np.array([0.6])
     )
 
-    if not step_rows:
+    if not step_t_parts:
         return (
             alt.Chart(pl.DataFrame({"time": [0.0], "y": [0.0]}))
             .mark_point(opacity=0.0, clip=True)
@@ -698,9 +807,20 @@ def build_survival_plot(
             .properties(width=width, height=height)
         )
 
+    all_x_arr = np.concatenate(step_t_parts)
+    all_est_y_arr = np.concatenate(step_y_parts)
+    df_step = pl.DataFrame(
+        {
+            "time": all_x_arr,
+            "y": all_est_y_arr,
+            "strata": pl.concat(step_s_parts),
+        }
+    )
+
     # Determine clean axis domains (trimming wild CI tails for unbounded plots like Classic .saPlotEstimateRange)
-    x_min = min(all_x) if is_cloglog else min(0.0, min(all_x))
-    x_max = max(all_x) if all_x else 1.0
+    x_min_raw = float(np.min(all_x_arr))
+    x_min = x_min_raw if is_cloglog else min(0.0, x_min_raw)
+    x_max = float(np.max(all_x_arr))
     if x_max <= x_min:
         x_max = x_min + 1.0
     x_ticks = None if is_cloglog else jg.pretty_breaks(x_min, x_max, n=6)
@@ -709,13 +829,16 @@ def build_survival_plot(
     if y_domain is not None:
         y_dom: list[float] | None = y_domain
     else:
-        est_lo, est_hi = min(all_est_y), max(all_est_y)
+        est_lo, est_hi = float(np.min(all_est_y_arr)), float(np.max(all_est_y_arr))
         span = max(est_hi - est_lo, abs(est_hi) * 0.25, 0.5)
-        if all_ci_y:
-            ci_hi = float(np.quantile(all_ci_y, 0.95))
-            ci_lo = float(np.quantile(all_ci_y, 0.025)) if is_cloglog else 0.0
-            lo_lim = min(est_lo, max(min(all_ci_y), min(ci_lo, est_lo - 0.25 * span))) if is_cloglog else 0.0
-            hi_lim = max(est_hi, min(max(all_ci_y), max(ci_hi, est_hi + 0.25 * span)))
+        if ci_lo_parts:
+            all_ci_y_arr = np.concatenate(ci_lo_parts + ci_hi_parts)
+            ci_hi = float(np.quantile(all_ci_y_arr, 0.95))
+            ci_lo = float(np.quantile(all_ci_y_arr, 0.025)) if is_cloglog else 0.0
+            ci_min = float(np.min(all_ci_y_arr))
+            ci_max = float(np.max(all_ci_y_arr))
+            lo_lim = min(est_lo, max(ci_min, min(ci_lo, est_lo - 0.25 * span))) if is_cloglog else 0.0
+            hi_lim = max(est_hi, min(ci_max, max(ci_hi, est_hi + 0.25 * span)))
         else:
             lo_lim = est_lo - 0.1 * span if is_cloglog else 0.0
             hi_lim = est_hi + 0.1 * span
@@ -741,13 +864,20 @@ def build_survival_plot(
 
     layers: list[alt.Chart] = []
 
-    if plot_ci and ci_rows:
-        df_ci = pl.DataFrame(ci_rows)
+    if plot_ci and ci_t_parts:
+        ci_lo_arr = np.concatenate(ci_lo_parts)
+        ci_hi_arr = np.concatenate(ci_hi_parts)
         if y_dom is not None:
-            df_ci = df_ci.with_columns(
-                pl.col("y_lo").clip(y_dom[0], y_dom[1]),
-                pl.col("y_hi").clip(y_dom[0], y_dom[1]),
-            )
+            ci_lo_arr = np.clip(ci_lo_arr, y_dom[0], y_dom[1])
+            ci_hi_arr = np.clip(ci_hi_arr, y_dom[0], y_dom[1])
+        df_ci = pl.DataFrame(
+            {
+                "time": np.concatenate(ci_t_parts),
+                "y_lo": ci_lo_arr,
+                "y_hi": ci_hi_arr,
+                "strata": pl.concat(ci_s_parts),
+            }
+        )
         ci_enc: dict[str, Any] = {
             "x": alt.X("time:Q", title=x_title, scale=x_scale, axis=x_axis),
             "y": alt.Y("y_lo:Q", title=y_title, scale=y_scale),
@@ -761,7 +891,6 @@ def build_survival_plot(
             .encode(**ci_enc)
         )
 
-    df_step = pl.DataFrame(step_rows)
     line_enc: dict[str, Any] = {
         "x": alt.X("time:Q", title=x_title, scale=x_scale, axis=x_axis),
         "y": alt.Y("y:Q", title=y_title, scale=y_scale),
@@ -779,8 +908,14 @@ def build_survival_plot(
         .encode(**line_enc)
     )
 
-    if censor_rows:
-        df_cens = pl.DataFrame(censor_rows)
+    if cens_t_parts:
+        df_cens = pl.DataFrame(
+            {
+                "time": np.concatenate(cens_t_parts),
+                "y": np.concatenate(cens_y_parts),
+                "strata": pl.concat(cens_s_parts),
+            }
+        )
         cens_enc: dict[str, Any] = {
             "x": alt.X("time:Q", title=x_title, scale=x_scale, axis=x_axis),
             "y": alt.Y("y:Q", title=y_title, scale=y_scale),

@@ -177,6 +177,50 @@ def col_to_str_list(series: pl.Series) -> list[str | None]:
     return [None if (v is None or v == "") else v for v in jasp.series_to_factor_labels(series)]
 
 
+def factor_codes_and_levels(series: pl.Series) -> tuple[np.ndarray, list[str]]:
+    """Return `(codes, ordered_levels)` in exact `jasp.factor_levels` order without Python row loops."""
+    n = series.len()
+    if n == 0:
+        return np.empty(0, dtype=np.int64), []
+
+    dtype = series.dtype
+    levels = jasp.factor_levels(series)
+
+    # Fast vectorized Polars path for String / Enum / Categorical / Integer dtypes
+    if (
+        isinstance(dtype, (pl.Enum, pl.Categorical))
+        or dtype == pl.String
+        or dtype.is_integer()
+    ):
+        s_str = series.cast(pl.String).fill_null("")
+        present_list = s_str.unique(maintain_order=True).to_list()
+        present = set(present_list)
+        ordered = [lv for lv in levels if lv in present]
+        ordered_set = set(ordered)
+        for v in present_list:
+            if v not in ordered_set:
+                ordered.append(v)
+                ordered_set.add(v)
+        if not ordered:
+            return np.zeros(n, dtype=np.int64), []
+        codes = s_str.cast(pl.Enum(ordered)).to_physical().to_numpy(writable=False).astype(np.int64, copy=True)
+        return codes, ordered
+
+    # Fallback preserving exact `format_level_value` / Duration formatting for Float/Bool/Duration/Date
+    raw = col_to_str_list(series)
+    vals = ["" if v is None else str(v) for v in raw]
+    present = set(vals)
+    ordered = [lv for lv in levels if lv in present]
+    ordered_set = set(ordered)
+    for v in vals:
+        if v not in ordered_set:
+            ordered.append(v)
+            ordered_set.add(v)
+    lvl_to_idx = {lv: idx for idx, lv in enumerate(ordered)}
+    codes = np.array([lvl_to_idx[v] for v in vals], dtype=np.int64)
+    return codes, ordered
+
+
 def recode_event_indicator(series: pl.Series, indicator: Any) -> np.ndarray:
     """Recode an event status column against `eventIndicator` (handles int/float/string/bool cleanly)."""
     ind_str = str(indicator).strip() if indicator is not None else "1"
@@ -184,6 +228,38 @@ def recode_event_indicator(series: pl.Series, indicator: Any) -> np.ndarray:
         ind_num: float | None = float(ind_str)
     except ValueError:
         ind_num = None
+
+    dtype = series.dtype
+    if dtype == pl.Boolean:
+        is_null = series.is_null().to_numpy()
+        vals = series.fill_null(False).to_numpy()
+        il = ind_str.lower()
+        if il in ("true", "1", "1.0"):
+            match = vals
+        elif il in ("false", "0", "0.0"):
+            match = ~vals
+        else:
+            match = np.where(vals, "True" == ind_str, "False" == ind_str)
+        return np.where(is_null, np.nan, np.where(match, 1.0, 0.0)).astype(np.float64)
+
+    if dtype.is_numeric():
+        arr = series.cast(pl.Float64).fill_null(float("nan")).to_numpy(writable=False)
+        is_na = np.isnan(arr)
+        if ind_num is not None:
+            match = arr == ind_num
+            return np.where(is_na, np.nan, np.where(match, 1.0, 0.0)).astype(np.float64)
+        return np.where(is_na, np.nan, 0.0).astype(np.float64)
+
+    if isinstance(dtype, (pl.Enum, pl.Categorical)) or dtype == pl.String:
+        s_str = series.cast(pl.String).str.strip_chars()
+        is_null = s_str.is_null().to_numpy()
+        exact_match = (s_str == ind_str).fill_null(False).to_numpy()
+        if ind_num is not None and not math.isnan(ind_num):
+            num_match = (s_str.cast(pl.Float64, strict=False) == ind_num).fill_null(False).to_numpy()
+            match = exact_match | num_match
+        else:
+            match = exact_match
+        return np.where(is_null, np.nan, np.where(match, 1.0, 0.0)).astype(np.float64)
 
     raw = series.to_list()
     out = np.full(len(raw), np.nan, dtype=np.float64)
@@ -275,8 +351,8 @@ def censoring_summary_rows(
 def emit_aligned_output_columns(
     report: jasp.Report,
     target_dataset: jasp.Dataset,
-    raw_row_ids: Sequence[int],
-    kept_indices: Sequence[int],
+    raw_row_ids: Sequence[int] | np.ndarray,
+    kept_indices: Sequence[int] | np.ndarray,
     columns: Sequence[dict[str, Any]],
 ) -> list[str]:
     """Emit row-aligned NEO `output_column` entries onto `target_dataset`.
@@ -284,7 +360,9 @@ def emit_aligned_output_columns(
     Each item in `columns` is `{name: str, values: Sequence[Any], type: "scale"|"nominal"}`.
     Returns warning messages for any non-finite values replaced with None.
     """
-    n_orig = len(raw_row_ids)
+    row_id_list = raw_row_ids.tolist() if isinstance(raw_row_ids, np.ndarray) else list(raw_row_ids)
+    kept_list = kept_indices.tolist() if isinstance(kept_indices, np.ndarray) else list(kept_indices)
+    n_orig = len(row_id_list)
     messages: list[str] = []
     seen_names: set[str] = set()
 
@@ -295,13 +373,13 @@ def emit_aligned_output_columns(
         seen_names.add(name)
         vals = rec["values"]
         col_type = "nominal" if rec.get("type") == "nominal" else "scale"
-        if len(vals) != len(kept_indices):
+        if len(vals) != len(kept_list):
             messages.append(f"{name}: length mismatch aligning exported values.")
             continue
 
         aligned: list[Any] = [None] * n_orig
         had_nonfinite = False
-        for pos, orig_idx in enumerate(kept_indices):
+        for pos, orig_idx in enumerate(kept_list):
             v = vals[pos]
             if col_type == "nominal":
                 aligned[orig_idx] = None if v is None else str(v)
@@ -324,7 +402,7 @@ def emit_aligned_output_columns(
             name=name,
             values=aligned,
             target=target_dataset,
-            row_ids=list(raw_row_ids),
+            row_ids=row_id_list,
             column_type=col_type,  # type: ignore[arg-type]
             commit="auto",
         )
@@ -989,77 +1067,88 @@ def kaplan_meier_fit(
     t = np.asarray(time, dtype=np.float64)
     ev = np.asarray(event, dtype=bool)
     w = np.ones(len(t), dtype=np.float64) if weights is None else np.asarray(weights, dtype=np.float64)
-    t0 = np.full(len(t), -np.inf, dtype=np.float64) if entry is None else np.asarray(entry, dtype=np.float64)
 
-    uniq_t = np.unique(t)
-    uniq_t.sort()
+    if len(t) == 0:
+        empty = np.empty(0, dtype=np.float64)
+        return {
+            "time": empty,
+            "n_risk": empty.copy(),
+            "n_event": empty.copy(),
+            "n_censor": empty.copy(),
+            "surv": empty.copy(),
+            "std_err": empty.copy(),
+            "lower": empty.copy(),
+            "upper": empty.copy(),
+            "cumhaz": empty.copy(),
+            "cumhaz_se": empty.copy(),
+        }
+
+    # O(N log N) grouped reductions via np.unique + np.bincount + prefix/suffix cumsum
+    uniq_t, inv = np.unique(t, return_inverse=True)
     n_t = len(uniq_t)
-    n_risk = np.zeros(n_t, dtype=np.float64)
-    n_event = np.zeros(n_t, dtype=np.float64)
-    n_censor = np.zeros(n_t, dtype=np.float64)
-    surv = np.ones(n_t, dtype=np.float64)
-    cumhaz = np.zeros(n_t, dtype=np.float64)
-    std_err = np.zeros(n_t, dtype=np.float64)
-    ch_se = np.zeros(n_t, dtype=np.float64)
+    n_event = np.bincount(inv, weights=w * ev, minlength=n_t).astype(np.float64)
+    n_censor = np.bincount(inv, weights=w * (~ev), minlength=n_t).astype(np.float64)
 
-    s_cur = 1.0
-    h_cur = 0.0
-    gw_sum = 0.0
-    na_var = 0.0
+    if entry is None:
+        w_at_t = np.bincount(inv, weights=w, minlength=n_t).astype(np.float64)
+        n_risk = np.cumsum(w_at_t[::-1])[::-1]
+    else:
+        t0 = np.asarray(entry, dtype=np.float64)
+        start_idx = np.searchsorted(uniq_t, t0, side="right")
+        valid = start_idx <= inv
+        if np.any(valid):
+            entered = np.cumsum(np.bincount(start_idx[valid], weights=w[valid], minlength=n_t + 1)[:n_t])
+            exited = np.cumsum(np.bincount(inv[valid] + 1, weights=w[valid], minlength=n_t + 1)[:n_t])
+            n_risk = np.maximum(entered - exited, 0.0)
+        else:
+            n_risk = np.zeros(n_t, dtype=np.float64)
 
-    for i, ti in enumerate(uniq_t):
-        at_risk = (t0 < ti) & (t >= ti)
-        nr = float(np.sum(w[at_risk]))
-        at_ti = t == ti
-        ne = float(np.sum(w[at_ti & ev]))
-        nc = float(np.sum(w[at_ti & (~ev)]))
-        n_risk[i] = nr
-        n_event[i] = ne
-        n_censor[i] = nc
+    active = (n_risk > 0.0) & (n_event > 0.0)
+    nr_safe = np.where(active, n_risk, 1.0)
+    dh = np.where(active, n_event / nr_safe, 0.0)
+    cumhaz = np.cumsum(dh)
+    if estimator == "fleming-harrington":
+        surv = np.exp(-cumhaz)
+    else:
+        surv = np.cumprod(np.where(active, np.maximum(0.0, 1.0 - dh), 1.0))
 
-        if nr > 0.0 and ne > 0.0:
-            if estimator == "fleming-harrington":
-                dh = ne / nr
-                h_cur += dh
-                s_cur = math.exp(-h_cur)
-            else:
-                s_cur *= max(0.0, 1.0 - ne / nr)
-                h_cur += ne / nr
-            if nr > ne:
-                gw_sum += ne / (nr * (nr - ne))
-            else:
-                gw_sum = float("inf")
-            na_var += ne / (nr * nr)
-        surv[i] = s_cur
-        cumhaz[i] = h_cur
-        std_err[i] = s_cur * math.sqrt(gw_sum) if (s_cur > 0.0 and math.isfinite(gw_sum)) else (0.0 if s_cur == 0.0 else float("nan"))
-        ch_se[i] = math.sqrt(na_var)
+    pos_diff = active & (n_risk > n_event)
+    denom_gw = np.where(pos_diff, n_risk * (n_risk - n_event), 1.0)
+    gw_inc = np.where(active, np.where(pos_diff, n_event / denom_gw, np.inf), 0.0)
+    gw_sum = np.cumsum(gw_inc)
+    na_var = np.cumsum(np.where(active, n_event / (nr_safe * nr_safe), 0.0))
+
+    with np.errstate(invalid="ignore", divide="ignore"):
+        std_err = np.where(
+            (surv > 0.0) & np.isfinite(gw_sum),
+            surv * np.sqrt(np.where(np.isfinite(gw_sum), gw_sum, 0.0)),
+            np.where(surv == 0.0, 0.0, np.nan),
+        )
+    ch_se = np.sqrt(na_var)
 
     # Confidence intervals (matching R survival::survfit conf.type: log, plain, log-log)
     z = float(stats.norm.ppf(0.5 + ci_level / 2.0))
     lower = np.full(n_t, np.nan, dtype=np.float64)
     upper = np.full(n_t, np.nan, dtype=np.float64)
-    for i in range(n_t):
-        s_i = surv[i]
-        se_i = std_err[i]
-        if s_i <= 0.0:
-            lower[i] = np.nan
-            upper[i] = np.nan
-        elif s_i >= 1.0 or not math.isfinite(se_i) or se_i == 0.0:
-            lower[i] = 1.0 if s_i >= 1.0 else np.nan
-            upper[i] = 1.0 if s_i >= 1.0 else np.nan
-        elif conf_type == "plain":
-            lower[i] = max(0.0, s_i - z * se_i)
-            upper[i] = min(1.0, s_i + z * se_i)
-        elif conf_type == "log-log":
-            if s_i < 1.0:
-                se_ll = se_i / (s_i * abs(math.log(s_i)))
-                lower[i] = s_i ** math.exp(z * se_ll)
-                upper[i] = s_i ** math.exp(-z * se_ll)
-        else:  # R survival default: "log"
-            se_log = se_i / s_i
-            lower[i] = max(0.0, s_i * math.exp(-z * se_log))
-            upper[i] = min(1.0, s_i * math.exp(z * se_log))
+    ge1 = surv >= 1.0
+    lower[ge1] = 1.0
+    upper[ge1] = 1.0
+    mid = (surv > 0.0) & (surv < 1.0) & np.isfinite(std_err) & (std_err != 0.0)
+    if np.any(mid):
+        sm = surv[mid]
+        sem = std_err[mid]
+        with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+            if conf_type == "plain":
+                lower[mid] = np.maximum(0.0, sm - z * sem)
+                upper[mid] = np.minimum(1.0, sm + z * sem)
+            elif conf_type == "log-log":
+                se_ll = sem / (sm * np.abs(np.log(sm)))
+                lower[mid] = sm ** np.exp(z * se_ll)
+                upper[mid] = sm ** np.exp(-z * se_ll)
+            else:  # R survival default: "log"
+                se_log = sem / sm
+                lower[mid] = np.maximum(0.0, sm * np.exp(-z * se_log))
+                upper[mid] = np.minimum(1.0, sm * np.exp(z * se_log))
 
     return {
         "time": uniq_t,
