@@ -528,8 +528,8 @@ def _gengamma_log_eval(
         # Limit Q -> 0 is Log-Normal(mu, sigma)
         wz = w[near_zero]
         logpdf[near_zero] = -lt[near_zero] - np.log(s_arr[near_zero]) - 0.5 * math.log(2.0 * math.pi) - 0.5 * (wz ** 2)
-        logcdf[near_zero] = stats.norm.logcdf(wz)
-        logsf[near_zero] = stats.norm.logsf(wz)
+        logcdf[near_zero] = special.log_ndtr(wz)
+        logsf[near_zero] = special.log_ndtr(-wz)
 
     nz = ~near_zero
     if np.any(nz):
@@ -744,12 +744,12 @@ def flexsurv_eval(
         logcdf = _safe_log1mexp(logsf)
     elif dist == "lnorm":
         mu = np.asarray(params["meanlog"], dtype=np.float64)
-        sd = np.asarray(params["sdlog"], dtype=np.float64)
+        sd = np.maximum(np.asarray(params["sdlog"], dtype=np.float64), 1e-300)
         lt = np.log(pos)
-        z = (lt - mu) / np.maximum(sd, 1e-300)
-        logpdf = -lt - np.log(np.maximum(sd, 1e-300)) - 0.5 * math.log(2.0 * math.pi) - 0.5 * (z ** 2)
-        logcdf = stats.norm.logcdf(z)
-        logsf = stats.norm.logsf(z)
+        z = (lt - mu) / sd
+        logpdf = -lt - np.log(sd) - 0.5 * math.log(2.0 * math.pi) - 0.5 * (z ** 2)
+        logcdf = special.log_ndtr(z)
+        logsf = special.log_ndtr(-z)
     elif dist == "llogis":
         shape = np.maximum(np.asarray(params["shape"], dtype=np.float64), 1e-300)
         scale = np.maximum(np.asarray(params["scale"], dtype=np.float64), 1e-300)
@@ -762,12 +762,26 @@ def flexsurv_eval(
         logsf = -np.maximum(u, 0.0) - log1p_neg
         logcdf = np.minimum(u, 0.0) - log1p_neg
     elif dist == "gamma":
-        shape = np.asarray(params["shape"], dtype=np.float64)
-        rate = np.asarray(params["rate"], dtype=np.float64)
-        sc = 1.0 / np.maximum(rate, 1e-300)
-        logpdf = stats.gamma.logpdf(pos, a=shape, scale=sc)
-        logcdf = stats.gamma.logcdf(pos, a=shape, scale=sc)
-        logsf = stats.gamma.logsf(pos, a=shape, scale=sc)
+        shape = np.maximum(np.asarray(params["shape"], dtype=np.float64), 1e-300)
+        rate = np.maximum(np.asarray(params["rate"], dtype=np.float64), 1e-300)
+        z = rate * pos
+        logpdf = shape * np.log(rate) + (shape - 1.0) * np.log(pos) - z - special.gammaln(shape)
+        upper = z > shape
+        logcdf = np.empty_like(z)
+        logsf = np.empty_like(z)
+        shape_vec = shape.ndim > 0
+        with np.errstate(divide="ignore"):
+            if np.any(upper):
+                a_hi = shape[upper] if shape_vec else shape
+                q_hi = special.gammaincc(a_hi, z[upper])
+                logsf[upper] = np.log(q_hi)
+                logcdf[upper] = np.log1p(-q_hi)
+            if np.any(~upper):
+                lo = ~upper
+                a_lo = shape[lo] if shape_vec else shape
+                p_lo = special.gammainc(a_lo, z[lo])
+                logcdf[lo] = np.log(p_lo)
+                logsf[lo] = np.log1p(-p_lo)
     elif dist == "gompertz":
         shape = np.broadcast_to(np.asarray(params["shape"], dtype=np.float64), pos.shape)
         rate = np.broadcast_to(np.asarray(params["rate"], dtype=np.float64), pos.shape)
@@ -853,11 +867,12 @@ def flexsurv_ppf(dist: str, p: np.ndarray | float, params: Mapping[str, float]) 
         with np.errstate(over="ignore", under="ignore"):
             q = np.exp(log_q)
     elif dist == "lnorm":
-        q = np.exp(float(params["meanlog"]) + float(params["sdlog"]) * stats.norm.ppf(p_arr))
+        with np.errstate(over="ignore", under="ignore"):
+            q = np.exp(float(params["meanlog"]) + float(params["sdlog"]) * special.ndtri(p_arr))
     elif dist == "llogis":
         q = float(params["scale"]) * ((p_arr / (1.0 - p_arr)) ** (1.0 / float(params["shape"])))
     elif dist == "gamma":
-        q = stats.gamma.ppf(p_arr, a=float(params["shape"]), scale=1.0 / float(params["rate"]))
+        q = special.gammaincinv(float(params["shape"]), p_arr) / max(float(params["rate"]), 1e-300)
     elif dist == "gompertz":
         a = float(params["shape"])
         b = float(params["rate"])
@@ -872,7 +887,7 @@ def flexsurv_ppf(dist: str, p: np.ndarray | float, params: Mapping[str, float]) 
         sigma = float(params["sigma"])
         Q = float(params["Q"])
         if abs(Q) < 1e-6:
-            q = np.exp(mu + sigma * stats.norm.ppf(p_arr))
+            q = np.exp(mu + sigma * special.ndtri(p_arr))
         else:
             k = 1.0 / (Q * Q)
             u = special.gammaincinv(k, p_arr) if Q > 0.0 else special.gammainccinv(k, p_arr)

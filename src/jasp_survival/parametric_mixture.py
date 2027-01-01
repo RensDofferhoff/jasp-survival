@@ -777,11 +777,23 @@ def _fast_censored_ll(
     t2: np.ndarray | None,
     event: np.ndarray | None,
 ) -> np.ndarray:
-    """Zero-overhead vectorized log-likelihood for common families; exact fallback to `_common`."""
-    if censoring_type in ("right", "left") and event is not None and dist in ("lnorm", "weibull", "llogis", "exp"):
+    """Zero-overhead vectorized log-likelihood computing only active branches; exact fallback to `_common`."""
+    if censoring_type in ("right", "left") and event is not None and dist in (
+        "lnorm",
+        "weibull",
+        "llogis",
+        "exp",
+        "gamma",
+        "gompertz",
+        "gengamma",
+    ):
+        is_right = censoring_type == "right"
         ev = event.astype(bool)
+        cens = ~ev
         pos = np.maximum(t1, 1e-300)
         le0 = t1 <= 0.0
+        has_le0 = bool(np.any(le0))
+
         if dist == "lnorm":
             mu = params["meanlog"]
             sd = np.maximum(params["sdlog"], 1e-300)
@@ -793,32 +805,44 @@ def _fast_censored_ll(
                 z_e = z[ev]
                 sd_e = sd[ev] if np.ndim(sd) > 0 else sd
                 out[ev] = -lt_e - np.log(sd_e) - _HALF_LOG_2PI - 0.5 * (z_e * z_e)
-            if np.any(~ev):
-                z_c = z[~ev]
-                out[~ev] = special.log_ndtr(-z_c) if censoring_type == "right" else special.log_ndtr(z_c)
-            if np.any(le0):
-                out = np.where(le0, -np.inf if censoring_type == "left" else np.where(ev, -np.inf, 0.0), out)
+            if np.any(cens):
+                z_c = z[cens]
+                out[cens] = special.log_ndtr(-z_c) if is_right else special.log_ndtr(z_c)
+            if has_le0:
+                out = np.where(le0, np.where(ev, -np.inf, 0.0) if is_right else -np.inf, out)
             return out
+
         if dist == "weibull":
             sh = np.maximum(params["shape"], 1e-300)
             sc = np.maximum(params["scale"], 1e-300)
             lz = np.log(pos) - np.log(sc)
             zsh = np.exp(np.clip(sh * lz, -500.0, 500.0))
-            if censoring_type == "right":
-                out = -zsh
-                if np.any(ev):
-                    sh_e = sh[ev] if np.ndim(sh) > 0 else sh
-                    sc_e = sc[ev] if np.ndim(sc) > 0 else sc
-                    out[ev] = np.log(sh_e) - np.log(sc_e) + (sh_e - 1.0) * lz[ev] - zsh[ev]
-                if np.any(le0):
-                    lt0 = t1 < 0.0
-                    eq0 = t1 == 0.0
-                    if np.any(lt0):
-                        out = np.where(lt0, np.where(ev, -np.inf, 0.0), out)
-                    if np.any(eq0):
-                        lp0 = np.where(sh < 1.0, np.inf, np.where(sh == 1.0, -np.log(sc), -np.inf))
-                        out = np.where(eq0, np.where(ev, lp0, 0.0), out)
-                return out
+            out = np.empty(len(t1), dtype=np.float64)
+            if np.any(ev):
+                sh_e = sh[ev] if np.ndim(sh) > 0 else sh
+                sc_e = sc[ev] if np.ndim(sc) > 0 else sc
+                out[ev] = np.log(sh_e) - np.log(sc_e) + (sh_e - 1.0) * lz[ev] - zsh[ev]
+            if np.any(cens):
+                ls_c = -zsh[cens]
+                if is_right:
+                    out[cens] = ls_c
+                else:
+                    with np.errstate(divide="ignore", invalid="ignore"):
+                        out[cens] = np.where(
+                            ls_c < -math.log(2.0),
+                            np.log1p(-np.exp(ls_c)),
+                            np.log(np.maximum(-np.expm1(ls_c), 1e-300)),
+                        )
+            if has_le0:
+                lt0 = t1 < 0.0
+                eq0 = t1 == 0.0
+                if np.any(lt0):
+                    out = np.where(lt0, np.where(ev, -np.inf, 0.0) if is_right else -np.inf, out)
+                if np.any(eq0):
+                    lp0 = np.where(sh < 1.0, np.inf, np.where(sh == 1.0, -np.log(sc), -np.inf))
+                    out = np.where(eq0, np.where(ev, lp0, 0.0 if is_right else -np.inf), out)
+            return out
+
         if dist == "llogis":
             sh = np.maximum(params["shape"], 1e-300)
             sc = np.maximum(params["scale"], 1e-300)
@@ -827,35 +851,374 @@ def _fast_censored_ll(
             abs_u = np.abs(u)
             with np.errstate(under="ignore"):
                 log1p_neg = np.log1p(np.exp(-abs_u))
-            if censoring_type == "right":
-                out = -np.maximum(u, 0.0) - log1p_neg
-                if np.any(ev):
-                    sh_e = sh[ev] if np.ndim(sh) > 0 else sh
-                    sc_e = sc[ev] if np.ndim(sc) > 0 else sc
-                    out[ev] = np.log(sh_e) - np.log(sc_e) - lz[ev] - abs_u[ev] - 2.0 * log1p_neg[ev]
-                if np.any(le0):
-                    lt0 = t1 < 0.0
-                    eq0 = t1 == 0.0
-                    if np.any(lt0):
-                        out = np.where(lt0, np.where(ev, -np.inf, 0.0), out)
-                    if np.any(eq0):
-                        lp0 = np.where(sh < 1.0, np.inf, np.where(sh == 1.0, -np.log(sc), -np.inf))
-                        out = np.where(eq0, np.where(ev, lp0, 0.0), out)
-                return out
+            out = np.empty(len(t1), dtype=np.float64)
+            if np.any(ev):
+                sh_e = sh[ev] if np.ndim(sh) > 0 else sh
+                sc_e = sc[ev] if np.ndim(sc) > 0 else sc
+                out[ev] = np.log(sh_e) - np.log(sc_e) - lz[ev] - abs_u[ev] - 2.0 * log1p_neg[ev]
+            if np.any(cens):
+                u_c = u[cens]
+                l1p_c = log1p_neg[cens]
+                out[cens] = (-np.maximum(u_c, 0.0) - l1p_c) if is_right else (np.minimum(u_c, 0.0) - l1p_c)
+            if has_le0:
+                lt0 = t1 < 0.0
+                eq0 = t1 == 0.0
+                if np.any(lt0):
+                    out = np.where(lt0, np.where(ev, -np.inf, 0.0) if is_right else -np.inf, out)
+                if np.any(eq0):
+                    lp0 = np.where(sh < 1.0, np.inf, np.where(sh == 1.0, -np.log(sc), -np.inf))
+                    out = np.where(eq0, np.where(ev, lp0, 0.0 if is_right else -np.inf), out)
+            return out
+
         if dist == "exp":
             rate = np.maximum(params["rate"], 1e-300)
             t_nn = np.maximum(t1, 0.0)
-            if censoring_type == "right":
-                out = -rate * t_nn
-                if np.any(ev):
-                    r_e = rate[ev] if np.ndim(rate) > 0 else rate
-                    out[ev] = np.log(r_e) + out[ev]
+            rt = rate * t_nn
+            out = np.empty(len(t1), dtype=np.float64)
+            if np.any(ev):
+                r_e = rate[ev] if np.ndim(rate) > 0 else rate
+                out[ev] = np.log(r_e) - rt[ev]
+            if np.any(cens):
+                ls_c = -rt[cens]
+                if is_right:
+                    out[cens] = ls_c
+                else:
+                    with np.errstate(divide="ignore", invalid="ignore"):
+                        out[cens] = np.where(
+                            ls_c < -math.log(2.0),
+                            np.log1p(-np.exp(ls_c)),
+                            np.log(np.maximum(-np.expm1(ls_c), 1e-300)),
+                        )
+            if has_le0:
                 lt0 = t1 < 0.0
                 if np.any(lt0):
-                    out = np.where(lt0, np.where(ev, -np.inf, 0.0), out)
+                    out = np.where(lt0, np.where(ev, -np.inf, 0.0) if is_right else -np.inf, out)
+                if not is_right:
+                    eq0 = t1 == 0.0
+                    if np.any(eq0):
+                        out = np.where(eq0 & cens, -np.inf, out)
+            return out
+
+        if dist == "gamma":
+            sh = np.maximum(params["shape"], 1e-300)
+            rt = np.maximum(params["rate"], 1e-300)
+            sh_vec = np.ndim(sh) > 0
+            rt_vec = np.ndim(rt) > 0
+            out = np.empty(len(t1), dtype=np.float64)
+            if np.any(ev):
+                pos_e = pos[ev]
+                sh_e = sh[ev] if sh_vec else sh
+                rt_e = rt[ev] if rt_vec else rt
+                out[ev] = (
+                    sh_e * np.log(rt_e)
+                    + (sh_e - 1.0) * np.log(pos_e)
+                    - rt_e * pos_e
+                    - special.gammaln(sh_e)
+                )
+            if np.any(cens):
+                pos_c = pos[cens]
+                sh_c = sh[cens] if sh_vec else sh
+                rt_c = rt[cens] if rt_vec else rt
+                z_c = rt_c * pos_c
+                upper = z_c > sh_c
+                c_out = np.empty(len(pos_c), dtype=np.float64)
+                with np.errstate(divide="ignore"):
+                    if np.any(upper):
+                        a_hi = sh_c[upper] if sh_vec else sh_c
+                        q_hi = special.gammaincc(a_hi, z_c[upper])
+                        c_out[upper] = np.log(q_hi) if is_right else np.log1p(-q_hi)
+                    if np.any(~upper):
+                        lo = ~upper
+                        a_lo = sh_c[lo] if sh_vec else sh_c
+                        p_lo = special.gammainc(a_lo, z_c[lo])
+                        c_out[lo] = np.log1p(-p_lo) if is_right else np.log(p_lo)
+                out[cens] = c_out
+            if has_le0:
+                lt0 = t1 < 0.0
+                eq0 = t1 == 0.0
+                if np.any(lt0):
+                    out = np.where(lt0, np.where(ev, -np.inf, 0.0) if is_right else -np.inf, out)
+                if np.any(eq0):
+                    lp0 = np.where(sh < 1.0, np.inf, np.where(sh == 1.0, np.log(rt), -np.inf))
+                    out = np.where(eq0, np.where(ev, lp0, 0.0 if is_right else -np.inf), out)
+            return out
+
+        if dist == "gompertz":
+            a = params["shape"]
+            b = np.maximum(params["rate"], 1e-300)
+            a_vec = np.ndim(a) > 0
+            b_vec = np.ndim(b) > 0
+            t_nn = np.maximum(t1, 0.0)
+            at = np.clip(a * t_nn, -500.0, 500.0)
+            near_zero = np.abs(a) < 1e-8
+            if np.ndim(near_zero) == 0:
+                H = (b * t_nn) if near_zero else np.maximum((b / a) * np.expm1(at), 0.0)
+            else:
+                H = np.maximum(np.where(near_zero, b * t_nn, (b / np.where(near_zero, 1.0, a)) * np.expm1(at)), 0.0)
+            out = np.empty(len(t1), dtype=np.float64)
+            if np.any(ev):
+                b_e = b[ev] if b_vec else b
+                out[ev] = np.log(b_e) + at[ev] - H[ev]
+            if np.any(cens):
+                ls_c = -H[cens]
+                if is_right:
+                    out[cens] = ls_c
+                else:
+                    with np.errstate(divide="ignore", invalid="ignore"):
+                        out[cens] = np.where(
+                            ls_c < -math.log(2.0),
+                            np.log1p(-np.exp(ls_c)),
+                            np.log(np.maximum(-np.expm1(ls_c), 1e-300)),
+                        )
+            if has_le0:
+                lt0 = t1 < 0.0
+                if np.any(lt0):
+                    out = np.where(lt0, np.where(ev, -np.inf, 0.0) if is_right else -np.inf, out)
+                if not is_right:
+                    eq0 = t1 == 0.0
+                    if np.any(eq0):
+                        out = np.where(eq0 & cens, -np.inf, out)
+            return out
+
+        if dist == "gengamma":
+            mu = params["mu"]
+            sd = np.maximum(params["sigma"], 1e-300)
+            q_p = params["Q"]
+            if np.ndim(q_p) == 0 and not has_le0:
+                qv = float(q_p)
+                lt = np.log(pos)
+                w = (lt - mu) / sd
+                out = np.empty(len(t1), dtype=np.float64)
+                if abs(qv) < 1e-6:
+                    if np.any(ev):
+                        sd_e = sd[ev] if np.ndim(sd) > 0 else sd
+                        out[ev] = -lt[ev] - np.log(sd_e) - _HALF_LOG_2PI - 0.5 * (w[ev] ** 2)
+                    if np.any(cens):
+                        w_c = w[cens]
+                        out[cens] = special.log_ndtr(-w_c) if is_right else special.log_ndtr(w_c)
+                    return out
+                k = 1.0 / (qv * qv)
+                log_k = math.log(k)
+                gammaln_k = float(special.gammaln(k))
+                if np.any(ev):
+                    qw_e = np.clip(qv * w[ev], -500.0, 500.0)
+                    u_e = np.exp(np.clip(log_k + qw_e, -500.0, 500.0))
+                    sd_e = sd[ev] if np.ndim(sd) > 0 else sd
+                    out[ev] = (
+                        math.log(abs(qv))
+                        + k * log_k
+                        + k * qw_e
+                        - u_e
+                        - gammaln_k
+                        - lt[ev]
+                        - np.log(sd_e)
+                    )
+                if np.any(cens):
+                    qw_c = np.clip(qv * w[cens], -500.0, 500.0)
+                    u_c = np.exp(np.clip(log_k + qw_c, -500.0, 500.0))
+                    want_upper = (is_right and qv > 0.0) or ((not is_right) and qv < 0.0)
+                    val_c = special.gammaincc(k, u_c) if want_upper else special.gammainc(k, u_c)
+                    out[cens] = np.log(np.clip(val_c, 1e-300, 1.0))
                 return out
 
     return censored_loglik_per_obs(dist, params, censoring_type, t1=t1, t2=t2, event=event)
+
+
+_ANALYTIC_GRAD_DISTS: frozenset[str] = frozenset({"exp", "lnorm", "weibull", "llogis", "gamma"})
+
+
+def _gamma_censored_logprob(
+    a_scalar: float,
+    z_c: np.ndarray,
+    is_right: bool,
+) -> np.ndarray:
+    """Pure-`scipy.special` log survival (right) or log CDF (left) for Gamma(a, 1) at `z_c > 0`."""
+    upper = z_c > a_scalar
+    out_c = np.empty(len(z_c), dtype=np.float64)
+    with np.errstate(divide="ignore"):
+        if np.any(upper):
+            q_hi = special.gammaincc(a_scalar, z_c[upper])
+            out_c[upper] = np.log(q_hi) if is_right else np.log1p(-q_hi)
+        if np.any(~upper):
+            lo = ~upper
+            p_lo = special.gammainc(a_scalar, z_c[lo])
+            out_c[lo] = np.log1p(-p_lo) if is_right else np.log(p_lo)
+    return out_c
+
+
+def _component_ll_and_grad(
+    dist: str,
+    u: np.ndarray,
+    beta: np.ndarray,
+    X: np.ndarray,
+    *,
+    is_right: bool,
+    t1: np.ndarray,
+    lt: np.ndarray,
+    ev_b: np.ndarray,
+    cens_b: np.ndarray,
+    has_ev: bool,
+    has_cens: bool,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact per-observation log-likelihood and gradient w.r.t. link params `(n, n_par)` for `t1 > 0`."""
+    n = len(t1)
+    has_cov = X.shape[1] > 0 and len(beta) > 0
+    xb = (X @ beta) if has_cov else None
+
+    if dist == "exp":
+        u0 = (float(u[0]) + xb) if has_cov else float(u[0])
+        lam = np.exp(np.clip(u0, -50.0, 50.0))
+        z = lam * t1
+        ll = np.empty(n, dtype=np.float64)
+        g = np.empty((n, 1), dtype=np.float64)
+        if has_ev:
+            u0_e = u0[ev_b] if has_cov else u0
+            z_e = z[ev_b]
+            ll[ev_b] = u0_e - z_e
+            g[ev_b, 0] = 1.0 - z_e
+        if has_cens:
+            z_c = z[cens_b]
+            if is_right:
+                ll[cens_b] = -z_c
+                g[cens_b, 0] = -z_c
+            else:
+                ls = -z_c
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    lc = np.where(
+                        ls < -math.log(2.0),
+                        np.log1p(-np.exp(ls)),
+                        np.log(np.maximum(-np.expm1(ls), 1e-300)),
+                    )
+                ll[cens_b] = lc
+                g[cens_b, 0] = z_c * np.exp(np.clip(ls - lc, -500.0, 500.0))
+        return ll, g
+
+    if dist == "lnorm":
+        mu = (float(u[0]) + xb) if has_cov else float(u[0])
+        u1 = float(u[1])
+        sd = math.exp(min(max(u1, -50.0), 50.0))
+        inv_sd = 1.0 / sd
+        z = (lt - mu) * inv_sd
+        ll = np.empty(n, dtype=np.float64)
+        g = np.empty((n, 2), dtype=np.float64)
+        if has_ev:
+            z_e = z[ev_b]
+            ll[ev_b] = -lt[ev_b] - u1 - _HALF_LOG_2PI - 0.5 * (z_e * z_e)
+            g[ev_b, 0] = z_e * inv_sd
+            g[ev_b, 1] = z_e * z_e - 1.0
+        if has_cens:
+            z_c = z[cens_b]
+            sgn = -1.0 if is_right else 1.0
+            lc = special.log_ndtr(sgn * z_c)
+            ll[cens_b] = lc
+            r = np.exp(np.clip(-_HALF_LOG_2PI - 0.5 * (z_c * z_c) - lc, -500.0, 500.0))
+            g[cens_b, 0] = (-sgn) * r * inv_sd
+            g[cens_b, 1] = (-sgn) * r * z_c
+        return ll, g
+
+    if dist == "weibull":
+        u0 = float(u[0])
+        a = math.exp(min(max(u0, -50.0), 50.0))
+        u1 = (float(u[1]) + xb) if has_cov else float(u[1])
+        y = lt - u1
+        w = np.clip(a * y, -500.0, 500.0)
+        v = np.exp(w)
+        ll = np.empty(n, dtype=np.float64)
+        g = np.empty((n, 2), dtype=np.float64)
+        if has_ev:
+            u1_e = u1[ev_b] if has_cov else u1
+            w_e = w[ev_b]
+            v_e = v[ev_b]
+            omv = 1.0 - v_e
+            ll[ev_b] = u0 - u1_e + (a - 1.0) * y[ev_b] - v_e
+            g[ev_b, 0] = 1.0 + w_e * omv
+            g[ev_b, 1] = -a * omv
+        if has_cens:
+            v_c = v[cens_b]
+            w_c = w[cens_b]
+            if is_right:
+                ll[cens_b] = -v_c
+                g[cens_b, 0] = -v_c * w_c
+                g[cens_b, 1] = a * v_c
+            else:
+                ls = -v_c
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    lc = np.where(
+                        ls < -math.log(2.0),
+                        np.log1p(-np.exp(ls)),
+                        np.log(np.maximum(-np.expm1(ls), 1e-300)),
+                    )
+                ll[cens_b] = lc
+                fac = v_c * np.exp(np.clip(ls - lc, -500.0, 500.0))
+                g[cens_b, 0] = fac * w_c
+                g[cens_b, 1] = -a * fac
+        return ll, g
+
+    if dist == "llogis":
+        u0 = float(u[0])
+        a = math.exp(min(max(u0, -50.0), 50.0))
+        u1 = (float(u[1]) + xb) if has_cov else float(u[1])
+        y = lt - u1
+        w = a * y
+        abs_w = np.abs(w)
+        with np.errstate(under="ignore"):
+            l1p = np.log1p(np.exp(-abs_w))
+        p = special.expit(w)
+        ll = np.empty(n, dtype=np.float64)
+        g = np.empty((n, 2), dtype=np.float64)
+        if has_ev:
+            u1_e = u1[ev_b] if has_cov else u1
+            w_e = w[ev_b]
+            om2p = 1.0 - 2.0 * p[ev_b]
+            ll[ev_b] = u0 - u1_e - y[ev_b] - abs_w[ev_b] - 2.0 * l1p[ev_b]
+            g[ev_b, 0] = 1.0 + w_e * om2p
+            g[ev_b, 1] = -a * om2p
+        if has_cens:
+            w_c = w[cens_b]
+            p_c = p[cens_b]
+            l1p_c = l1p[cens_b]
+            if is_right:
+                ll[cens_b] = -np.maximum(w_c, 0.0) - l1p_c
+                g[cens_b, 0] = -p_c * w_c
+                g[cens_b, 1] = a * p_c
+            else:
+                ll[cens_b] = np.minimum(w_c, 0.0) - l1p_c
+                om_p = 1.0 - p_c
+                g[cens_b, 0] = om_p * w_c
+                g[cens_b, 1] = -a * om_p
+        return ll, g
+
+    # gamma: shape (u0, scalar), rate (u1, location)
+    u0 = float(u[0])
+    a = math.exp(min(max(u0, -50.0), 50.0))
+    u1 = (float(u[1]) + xb) if has_cov else float(u[1])
+    b = np.exp(np.clip(u1, -50.0, 50.0))
+    z = b * t1
+    gln_a = float(special.gammaln(a))
+    ll = np.empty(n, dtype=np.float64)
+    g = np.empty((n, 2), dtype=np.float64)
+    if has_ev:
+        u1_e = u1[ev_b] if has_cov else u1
+        lt_e = lt[ev_b]
+        z_e = z[ev_b]
+        psi_a = float(special.digamma(a))
+        ll[ev_b] = a * u1_e + (a - 1.0) * lt_e - z_e - gln_a
+        g[ev_b, 0] = a * (u1_e + lt_e - psi_a)
+        g[ev_b, 1] = a - z_e
+    if has_cens:
+        z_c = z[cens_b]
+        lc = _gamma_censored_logprob(a, z_c, is_right)
+        ll[cens_b] = lc
+        log_dQ_du1 = a * np.log(np.maximum(z_c, 1e-300)) - z_c - gln_a
+        sgn = -1.0 if is_right else 1.0
+        g[cens_b, 1] = sgn * np.exp(np.clip(log_dQ_du1 - lc, -500.0, 500.0))
+        h = 1e-6
+        lp_h = _gamma_censored_logprob(a * math.exp(h), z_c, is_right)
+        lm_h = _gamma_censored_logprob(a * math.exp(-h), z_c, is_right)
+        with np.errstate(invalid="ignore"):
+            dg0 = (lp_h - lm_h) / (2.0 * h)
+        g[cens_b, 0] = np.where(np.isfinite(dg0), dg0, 0.0)
+    return ll, g
 
 
 def _mixture_component_loglik_matrix(
@@ -1826,6 +2189,67 @@ def _safe_box_bounds(
     return bounds
 
 
+def _fast_em_bfgs(
+    obj_and_grad: Any,
+    z0: np.ndarray,
+    bounds: Sequence[tuple[float | None, float | None]],
+    *,
+    maxiter: int,
+    ftol: float,
+) -> tuple[np.ndarray, float, bool]:
+    """Lightweight pure-NumPy box-projected BFGS for generalized EM M-steps (zero SciPy wrapper overhead)."""
+    d = len(z0)
+    lo = np.array([-np.inf if b[0] is None else float(b[0]) for b in bounds], dtype=np.float64)
+    hi = np.array([np.inf if b[1] is None else float(b[1]) for b in bounds], dtype=np.float64)
+    z = np.clip(z0.astype(np.float64, copy=True), lo, hi)
+    f, g = obj_and_grad(z)
+    if not math.isfinite(f):
+        return z, f, False
+    H = np.eye(d, dtype=np.float64)
+    for _ in range(maxiter):
+        # Projected gradient check
+        pg = np.where((z <= lo + 1e-12) & (g > 0.0), 0.0, np.where((z >= hi - 1e-12) & (g < 0.0), 0.0, g))
+        if float(np.max(np.abs(pg))) <= 1e-6:
+            return z, f, True
+        p = -(H @ g)
+        if float(np.dot(p, g)) >= 0.0:
+            p = -g
+            H = np.eye(d, dtype=np.float64)
+        # Armijo backtracking with box projection
+        alpha = 1.0
+        accepted = False
+        for _ls in range(12):
+            z_new = np.clip(z + alpha * p, lo, hi)
+            s = z_new - z
+            slope = float(np.dot(g, s))
+            if slope >= 0.0:
+                if _ls == 0:
+                    p = -g
+                    H = np.eye(d, dtype=np.float64)
+                    continue
+                break
+            f_new, g_new = obj_and_grad(z_new)
+            if math.isfinite(f_new) and f_new <= f + 1e-4 * slope:
+                accepted = True
+                break
+            alpha *= 0.5
+        if not accepted:
+            return z, f, False
+        df = f - f_new
+        y = g_new - g
+        sy = float(np.dot(s, y))
+        z, f, g = z_new, f_new, g_new
+        if df <= ftol * max(1.0, abs(f)):
+            return z, f, True
+        if sy > 1e-12 * float(np.dot(s, s)) ** 0.5 * float(np.dot(y, y)) ** 0.5:
+            rho = 1.0 / sy
+            Hy = H @ y
+            H = H + (sy + float(np.dot(y, Hy))) * (rho * rho) * np.outer(s, s) - rho * (
+                np.outer(Hy, s) + np.outer(s, Hy)
+            )
+    return z, f, True
+
+
 def _fit_single_component_mle(
     dist: str,
     censoring_type: str,
@@ -1841,6 +2265,7 @@ def _fit_single_component_mle(
     fixed_dict: Mapping[str, float] | None = None,
     maxiter: int = 500,
     ftol: float = 1e-12,
+    polish_bfgs: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, float, bool]:
     """Fit a single parametric component with case/EM weights; returns `(u, beta, loglik, converged)`."""
     spec = DIST_SPECS[dist]
@@ -1901,9 +2326,78 @@ def _fit_single_component_mle(
     if not free_idx:
         return full0[:n_par], full0[n_par:], _eval_ll(full0), True
 
+    # Closed-form M-step fast paths when no covariates and no fixed parameters
+    if n_cov == 0 and not fixed_map and ev_f is not None:
+        ev_b = ev_f.astype(bool)
+        if dist == "exp" and censoring_type in ("right", "counting") and constraint is None:
+            ev_w = float(np.sum(w_f[ev_b]))
+            exposure = float(
+                np.sum(w_f * (t2_f - t1_f if (censoring_type == "counting" and t2_f is not None) else np.maximum(t1_f, 0.0)))
+            )
+            if ev_w > 0.0 and exposure > 0.0:
+                u_cf = np.array([math.log(np.clip(ev_w / exposure, 1e-10, 1e10))], dtype=np.float64)
+                return u_cf, np.zeros(0, dtype=np.float64), _eval_ll(u_cf), True
+        elif dist == "lnorm" and censoring_type in ("right", "left") and bool(np.all(ev_b)) and bool(np.all(t1_f > 0.0)):
+            lt = np.log(t1_f)
+            mu_cf = float(np.sum(w_f * lt) / w_sum)
+            var_cf = float(np.sum(w_f * ((lt - mu_cf) ** 2)) / w_sum)
+            sd_cf = max(math.sqrt(max(var_cf, 1e-24)), 1e-10)
+            u_cf = np.array([mu_cf, math.log(sd_cf)], dtype=np.float64)
+            if constraint is not None:
+                u_cf = _project_feasible(u_cf, spec, 1, constraint)
+            return u_cf, np.zeros(0, dtype=np.float64), _eval_ll(u_cf), True
+
     def _obj(z: np.ndarray) -> float:
         ll = _eval_ll(_expand(z))
         return -ll / max(w_sum, 1.0)
+
+    use_analytic_grad = (
+        dist in _ANALYTIC_GRAD_DISTS
+        and censoring_type in ("right", "left")
+        and ev_f is not None
+        and len(t1_f) > 0
+        and bool(np.all(t1_f > 0.0))
+    )
+    if use_analytic_grad:
+        assert ev_f is not None
+        ev_b_f = ev_f.astype(bool)
+        cens_b_f = ~ev_b_f
+        has_ev_f = bool(np.any(ev_b_f))
+        has_cens_f = bool(np.any(cens_b_f))
+        is_right_f = censoring_type == "right"
+        lt_f = np.log(t1_f)
+        loc_idx_f = spec.pars.index(spec.location)
+        inv_w = 1.0 / max(w_sum, 1.0)
+        free_idx_arr = np.asarray(free_idx, dtype=np.intp)
+
+        def _obj_and_grad(z: np.ndarray) -> tuple[float, np.ndarray]:
+            vec = _expand(z)
+            ll_v, g_v = _component_ll_and_grad(
+                dist,
+                vec[:n_par],
+                vec[n_par:],
+                X_f,
+                is_right=is_right_f,
+                t1=t1_f,
+                lt=lt_f,
+                ev_b=ev_b_f,
+                cens_b=cens_b_f,
+                has_ev=has_ev_f,
+                has_cens=has_cens_f,
+            )
+            tot = float(np.sum(w_f * ll_v))
+            if not math.isfinite(tot):
+                return 1e30, np.zeros(len(free_idx), dtype=np.float64)
+            g_u = (w_f[:, None] * g_v).sum(axis=0)
+            if n_cov > 0:
+                g_b = X_f.T @ (w_f * g_v[:, loc_idx_f])
+                g_full = np.concatenate([g_u, g_b])
+            else:
+                g_full = g_u
+            g_free = -g_full[free_idx_arr] * inv_w
+            if not np.all(np.isfinite(g_free)):
+                g_free = np.where(np.isfinite(g_free), g_free, 0.0)
+            return -tot * inv_w, g_free
 
     all_bounds = _safe_box_bounds(spec, 1, n_cov, constraint)
     free_bounds = [all_bounds[i] for i in free_idx]
@@ -1914,29 +2408,36 @@ def _fit_single_component_mle(
         if hi_b is not None and z0[pos] > hi_b:
             z0[pos] = hi_b
 
-    res = optimize.minimize(
-        _obj,
-        z0,
-        method="L-BFGS-B",
-        bounds=free_bounds,
-        options={"maxiter": maxiter, "ftol": ftol, "gtol": 1e-7},
-    )
-    best_z = res.x.copy()
-    best_fun = float(res.fun)
-    conv = bool(res.success)
-
-    # Polish with BFGS when unconstrained and not cleanly converged
-    if constraint is None and (not conv or best_fun > 1e10):
-        res2 = optimize.minimize(
-            _obj,
-            best_z,
-            method="BFGS",
-            options={"maxiter": maxiter, "gtol": 1e-7},
+    if use_analytic_grad and not polish_bfgs:
+        best_z, best_fun, conv = _fast_em_bfgs(
+            _obj_and_grad, z0, free_bounds, maxiter=maxiter, ftol=ftol
         )
-        if math.isfinite(float(res2.fun)) and float(res2.fun) < best_fun:
-            best_z = res2.x.copy()
-            best_fun = float(res2.fun)
-            conv = bool(res2.success)
+    else:
+        res = optimize.minimize(
+            _obj_and_grad if use_analytic_grad else _obj,
+            z0,
+            method="L-BFGS-B",
+            jac=use_analytic_grad,
+            bounds=free_bounds,
+            options={"maxiter": maxiter, "ftol": ftol, "gtol": 1e-7},
+        )
+        best_z = res.x.copy()
+        best_fun = float(res.fun)
+        conv = bool(res.success)
+
+        # Polish with BFGS when unconstrained and not cleanly converged
+        if polish_bfgs and constraint is None and (not conv or best_fun > 1e10):
+            res2 = optimize.minimize(
+                _obj_and_grad if use_analytic_grad else _obj,
+                best_z,
+                method="BFGS",
+                jac=use_analytic_grad,
+                options={"maxiter": maxiter, "gtol": 1e-7},
+            )
+            if math.isfinite(float(res2.fun)) and float(res2.fun) < best_fun:
+                best_z = res2.x.copy()
+                best_fun = float(res2.fun)
+                conv = bool(res2.success)
 
     vec = _expand(best_z)
     if constraint is not None:
@@ -2003,6 +2504,8 @@ def _run_em(
         new_obs_params: list[dict[str, float | np.ndarray]] = []
         failed = False
 
+        m_maxiter = 15 if it == 1 else 6
+        m_ftol = 1e-6 if it == 1 else 1e-5
         for k in range(components):
             wk = posterior[:, k] * weights
             try:
@@ -2018,8 +2521,9 @@ def _run_em(
                     init_beta=None if prev_beta is None else prev_beta[k],
                     constraint=constraint,
                     fixed_dict=fixed_by_comp[k],
-                    maxiter=60,
-                    ftol=1e-8,
+                    maxiter=m_maxiter,
+                    ftol=m_ftol,
+                    polish_bfgs=False,
                 )
             except Exception:
                 failed = True
@@ -2062,6 +2566,11 @@ def _run_em(
         if it > 1 and new_loglik < prev_loglik - 1e-6 * abs(prev_loglik):
             break
 
+        if it > 1 and prev_u is not None:
+            max_du = max(float(np.max(np.abs(nu - pu))) for nu, pu in zip(new_u, prev_u))
+        else:
+            max_du = float("inf")
+
         prev_u = new_u
         prev_beta = new_beta
         prev_ll_mat = new_ll_mat
@@ -2082,7 +2591,13 @@ def _run_em(
             first_state = state
         last_state = state
 
-        if math.isfinite(prev_loglik) and abs(new_loglik - prev_loglik) < 1e-8 * max(1.0, abs(new_loglik)):
+        if (
+            math.isfinite(prev_loglik)
+            and (
+                abs(new_loglik - prev_loglik) < 1e-5 * max(1.0, abs(new_loglik))
+                or max_du < 1e-3
+            )
+        ):
             break
         prev_loglik = new_loglik
 
@@ -2387,33 +2902,66 @@ def _fit_mixture_core(
 
     all_bounds = _safe_box_bounds(spec, components, n_cov, constraint)
     free_bounds = [all_bounds[i] for i in free_idx]
+    use_mix_grad = (
+        dist in _ANALYTIC_GRAD_DISTS
+        and censoring_type in ("right", "left")
+        and event is not None
+        and n_obs > 0
+        and bool(np.all(t1 > 0.0))
+    )
+    if use_mix_grad:
+        assert event is not None
+        mix_ev_b = event.astype(bool)
+        mix_cens_b = ~mix_ev_b
+        mix_has_ev = bool(np.any(mix_ev_b))
+        mix_has_cens = bool(np.any(mix_cens_b))
+        mix_is_right = censoring_type == "right"
+        mix_lt = np.log(t1)
+        mix_loc_idx = spec.pars.index(spec.location)
+        mix_inv_w = 1.0 / max(w_total, 1.0)
+        mix_free_arr = np.asarray(free_idx, dtype=np.intp)
+        mix_n_w = components - 1
 
     candidates: list[dict[str, Any]] = []
     failed_attempts = 0
     succeeded_start_names: set[str] = set()
-    polish_cache: dict[tuple[float, ...], tuple[np.ndarray, bool]] = {}
+    em_cache: dict[bytes, list[dict[str, Any]]] = {}
+    polish_entries: list[tuple[np.ndarray, np.ndarray, bool]] = []
+
+    def _lookup_polished(z0_vec: np.ndarray) -> tuple[np.ndarray, bool] | None:
+        for z_prev, z_opt_prev, conv_prev in polish_entries:
+            if float(np.max(np.abs(z0_vec - z_prev))) < 2e-2:
+                return z_opt_prev, conv_prev
+        return None
 
     for start in starts:
         jasp.check_cancelled()
-        states = _run_em(
-            dist=dist,
-            components=components,
-            censoring_type=censoring_type,
-            t1=t1,
-            t2=t2,
-            event=event,
-            X=X,
-            weights=weights,
-            init_posterior=start["posterior"],
-            iterations=em_iterations,
-            constraint=constraint,
-            fixed_by_comp=fixed_by_comp,
-        )
+        post_key = np.ascontiguousarray(start["posterior"], dtype=np.float64).tobytes()
+        if post_key in em_cache:
+            states = em_cache[post_key]
+        else:
+            states = _run_em(
+                dist=dist,
+                components=components,
+                censoring_type=censoring_type,
+                t1=t1,
+                t2=t2,
+                event=event,
+                X=X,
+                weights=weights,
+                init_posterior=start["posterior"],
+                iterations=em_iterations,
+                constraint=constraint,
+                fixed_by_comp=fixed_by_comp,
+            )
+            em_cache[post_key] = states
         if not states:
             failed_attempts += 1
             continue
 
-        for state in states:
+        # Polish converged EM basin (`last_state`) first; fall back to `first_state` only if needed
+        ordered_states = list(reversed(states))
+        for st_pos, state in enumerate(ordered_states):
             jasp.check_cancelled()
             u_list = state["u_list"]
             b_list = state["beta_list"]
@@ -2438,21 +2986,77 @@ def _fit_mixture_core(
                 if hi_b is not None and z0[pos] > hi_b:
                     z0[pos] = hi_b
 
-            cache_key = tuple(np.round(z0, 4).tolist())
-            if cache_key in polish_cache:
-                z_opt, conv = polish_cache[cache_key]
+            cached = _lookup_polished(z0)
+            if cached is not None:
+                z_opt, conv = cached
             else:
                 def _obj_mix(z: np.ndarray, _base: np.ndarray = theta0) -> float:
                     ll = _eval_full_ll(_expand(z, _base))
                     return -ll / max(w_total, 1.0)
 
+                if use_mix_grad:
+                    def _obj_mix_and_grad(
+                        z: np.ndarray, _base: np.ndarray = theta0
+                    ) -> tuple[float, np.ndarray]:
+                        vec = _expand(z, _base)
+                        u_l, a_v, b_l = _unpack_mixture_vector(vec, spec, components, n_cov)
+                        log_p = _stick_breaking_log_probs(a_v)
+                        ll_mat = np.empty((n_obs, components), dtype=np.float64)
+                        g_comps: list[np.ndarray] = []
+                        for k in range(components):
+                            ll_k, g_k = _component_ll_and_grad(
+                                dist,
+                                u_l[k],
+                                b_l[k],
+                                X,
+                                is_right=mix_is_right,
+                                t1=t1,
+                                lt=mix_lt,
+                                ev_b=mix_ev_b,
+                                cens_b=mix_cens_b,
+                                has_ev=mix_has_ev,
+                                has_cens=mix_has_cens,
+                            )
+                            ll_mat[:, k] = ll_k
+                            g_comps.append(g_k)
+                        joint = ll_mat + log_p[None, :]
+                        marginal = _logsumexp_rows(joint)
+                        tot = float(np.sum(weights * marginal))
+                        if not math.isfinite(tot):
+                            return 1e30, np.zeros(len(free_idx), dtype=np.float64)
+                        with np.errstate(under="ignore", invalid="ignore"):
+                            gamma = np.exp(joint - marginal[:, None])
+                        w_gamma = weights[:, None] * gamma
+                        g_full = np.empty(n_total, dtype=np.float64)
+                        pos_g = 0
+                        for k in range(components):
+                            wg_k = w_gamma[:, k]
+                            g_full[pos_g : pos_g + n_par] = (wg_k[:, None] * g_comps[k]).sum(axis=0)
+                            pos_g += n_par
+                        # Stick-breaking logit gradients
+                        W_k = w_gamma.sum(axis=0)
+                        v_a = special.expit(np.clip(a_v, -35.0, 35.0))
+                        rem_tail = np.cumsum(W_k[::-1])[::-1]
+                        g_full[pos_g : pos_g + mix_n_w] = W_k[:-1] * (1.0 - v_a) - rem_tail[1:] * v_a
+                        pos_g += mix_n_w
+                        if n_cov > 0:
+                            for k in range(components):
+                                wg_k = w_gamma[:, k]
+                                g_full[pos_g : pos_g + n_cov] = X.T @ (wg_k * g_comps[k][:, mix_loc_idx])
+                                pos_g += n_cov
+                        g_free = -g_full[mix_free_arr] * mix_inv_w
+                        if not np.all(np.isfinite(g_free)):
+                            g_free = np.where(np.isfinite(g_free), g_free, 0.0)
+                        return -tot * mix_inv_w, g_free
+
                 try:
                     res = optimize.minimize(
-                        _obj_mix,
+                        _obj_mix_and_grad if use_mix_grad else _obj_mix,
                         z0,
                         method="L-BFGS-B",
+                        jac=use_mix_grad,
                         bounds=free_bounds,
-                        options={"maxiter": 1000, "ftol": 1e-13, "gtol": 1e-7},
+                        options={"maxiter": 1000, "ftol": 1e-14, "gtol": 1e-8},
                     )
                     z_opt = res.x.copy()
                     f_opt = float(res.fun)
@@ -2462,16 +3066,17 @@ def _fit_mixture_core(
                     # Unconstrained BFGS polish only when L-BFGS-B gradient is not yet tight
                     if constraint is None and ((not conv) or jac_max > 1e-5):
                         res_bfgs = optimize.minimize(
-                            _obj_mix,
+                            _obj_mix_and_grad if use_mix_grad else _obj_mix,
                             z_opt,
                             method="BFGS",
+                            jac=use_mix_grad,
                             options={"maxiter": 400, "gtol": 1e-7},
                         )
                         if math.isfinite(float(res_bfgs.fun)) and float(res_bfgs.fun) <= f_opt + 1e-12:
                             z_opt = res_bfgs.x.copy()
                             f_opt = float(res_bfgs.fun)
                             conv = conv or bool(res_bfgs.success)
-                    polish_cache[cache_key] = (z_opt, conv)
+                    polish_entries.append((z0.copy(), z_opt.copy(), conv))
                 except Exception:
                     failed_attempts += 1
                     continue
@@ -2558,6 +3163,8 @@ def _fit_mixture_core(
                     "ev_ess": ev_ess,
                 }
             )
+            if st_pos == 0 and conv and not degenerate:
+                break
 
     if not candidates:
         raise ValueError("The mixture model could not be estimated from any starting value.")
@@ -3121,11 +3728,97 @@ def _predict_curve_with_ci(
         return {"time": t_arr, "est": est, "lcl": lcl, "ucl": ucl}
 
     sim_mat = np.full((B, len(t_arr)), np.nan, dtype=np.float64)
-    for b in range(B):
-        th_b = theta_hat.copy()
-        th_b[free_idx] = draws_free[b]
-        bl_b, pr_b = _fit_params_at_x(fit, x_row, theta_override=th_b)
-        sim_mat[b, :] = _eval_measure(bl_b, pr_b)
+    if measure == "density" and dist in ("exp", "weibull", "lnorm", "llogis", "gamma"):
+        # Vectorized single-branch density over all B simulation draws at once
+        spec_ci = DIST_SPECS[dist]
+        K_ci = int(fit["components"])
+        n_par_ci = len(spec_ci.pars)
+        n_cov_ci = len(fit["cov_names"])
+        loc_idx_ci = spec_ci.pars.index(spec_ci.location)
+        thetas_b = np.broadcast_to(theta_hat, (B, len(theta_hat))).copy()
+        thetas_b[:, free_idx] = draws_free
+        # Stick-breaking log probs (B, K)
+        if K_ci == 1:
+            log_pr_b = np.zeros((B, 1), dtype=np.float64)
+        else:
+            a_start = K_ci * n_par_ci
+            a_mat = np.clip(thetas_b[:, a_start : a_start + K_ci - 1], -35.0, 35.0)
+            log_v = -np.logaddexp(0.0, -a_mat)
+            log_1mv = -np.logaddexp(0.0, a_mat)
+            log_pr_b = np.empty((B, K_ci), dtype=np.float64)
+            cum = np.zeros(B, dtype=np.float64)
+            for k in range(K_ci - 1):
+                log_pr_b[:, k] = cum + log_v[:, k]
+                cum = cum + log_1mv[:, k]
+            log_pr_b[:, K_ci - 1] = cum
+
+        pos_t = np.maximum(t_arr, 1e-300)[None, :]  # (1, T)
+        lt_t = np.log(pos_t)
+        has_lt0 = bool(np.any(t_arr < 0.0))
+        b_start = K_ci * n_par_ci + (K_ci - 1)
+        lp_all = np.empty((B, K_ci, len(t_arr)), dtype=np.float64)
+        for k in range(K_ci):
+            uk_mat = thetas_b[:, k * n_par_ci : (k + 1) * n_par_ci].copy()
+            if n_cov_ci > 0 and len(x_row) == n_cov_ci:
+                bk_mat = thetas_b[:, b_start + k * n_cov_ci : b_start + (k + 1) * n_cov_ci]
+                uk_mat[:, loc_idx_ci] = uk_mat[:, loc_idx_ci] + bk_mat @ x_row
+            if dist == "gamma":
+                u0 = np.clip(uk_mat[:, 0], -50.0, 50.0)[:, None]
+                u1 = np.clip(uk_mat[:, 1], -50.0, 50.0)[:, None]
+                sh = np.exp(u0)
+                rt = np.exp(u1)
+                lp_k = sh * u1 + (sh - 1.0) * lt_t - rt * pos_t - special.gammaln(sh)
+            elif dist == "llogis":
+                u0 = np.clip(uk_mat[:, 0], -50.0, 50.0)[:, None]
+                u1 = np.clip(uk_mat[:, 1], -50.0, 50.0)[:, None]
+                sh = np.exp(u0)
+                lz = lt_t - u1
+                u = sh * lz
+                au = np.abs(u)
+                with np.errstate(under="ignore"):
+                    l1p = np.log1p(np.exp(-au))
+                lp_k = u0 - u1 - lz - au - 2.0 * l1p
+            elif dist == "weibull":
+                u0 = np.clip(uk_mat[:, 0], -50.0, 50.0)[:, None]
+                u1 = np.clip(uk_mat[:, 1], -50.0, 50.0)[:, None]
+                sh = np.exp(u0)
+                lz = lt_t - u1
+                lp_k = u0 - u1 + (sh - 1.0) * lz - np.exp(np.clip(sh * lz, -500.0, 500.0))
+            elif dist == "lnorm":
+                mu = uk_mat[:, 0:1]
+                u1 = np.clip(uk_mat[:, 1], -50.0, 50.0)[:, None]
+                sd = np.exp(u1)
+                z = (lt_t - mu) / sd
+                lp_k = -lt_t - u1 - _HALF_LOG_2PI - 0.5 * (z * z)
+            else:  # exp
+                u0 = np.clip(uk_mat[:, 0], -50.0, 50.0)[:, None]
+                rt = np.exp(u0)
+                lp_k = u0 - rt * np.maximum(t_arr, 0.0)[None, :]
+            if has_lt0:
+                lp_k[:, t_arr < 0.0] = -np.inf
+            lp_all[:, k, :] = lp_k + log_pr_b[:, k : k + 1]
+        m_max = np.max(lp_all, axis=1)
+        fin_m = np.isfinite(m_max)
+        logpdf_b = m_max.copy()
+        if np.any(fin_m):
+            with np.errstate(under="ignore"):
+                s_exp = np.sum(np.exp(lp_all - np.where(fin_m, m_max, 0.0)[:, None, :]), axis=1)
+            logpdf_b = np.where(fin_m, m_max + np.log(np.maximum(s_exp, 1e-300)), m_max)
+        with np.errstate(over="ignore", under="ignore"):
+            pdf_b = np.where(
+                np.isposinf(logpdf_b),
+                np.inf,
+                np.where(np.isneginf(logpdf_b), 0.0, np.exp(np.clip(logpdf_b, -700.0, 700.0))),
+            )
+        if has_lt0:
+            pdf_b[:, t_arr < 0.0] = 0.0
+        sim_mat[:, :] = pdf_b
+    else:
+        for b in range(B):
+            th_b = theta_hat.copy()
+            th_b[free_idx] = draws_free[b]
+            bl_b, pr_b = _fit_params_at_x(fit, x_row, theta_override=th_b)
+            sim_mat[b, :] = _eval_measure(bl_b, pr_b)
 
     alpha = 1.0 - ci_level
     q_lo = alpha if direction == "lower" else (0.5 * alpha)
