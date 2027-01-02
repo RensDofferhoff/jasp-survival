@@ -55,7 +55,9 @@ from ._common import (
     format_time_label,
     is_whole_number,
     kaplan_meier_fit,
+    nice_log_domain_and_ticks,
     param_to_unconstrained,
+    plot_estimate_range,
     recode_event_indicator,
     resolve_primary_dataset,
     resolve_time_unit_for_columns,
@@ -3571,7 +3573,7 @@ def _compute_histogram_bins(values: np.ndarray, rule: str, manual_bins: int) -> 
         vals,
         bin_width_type=kind,
         manual_bins=max(3, min(int(manual_bins), 200)),
-        use_pretty=False,
+        use_pretty=(kind != "manual"),
     )
     if len(edges) > 201:
         edges = np.linspace(float(edges[0]), float(edges[-1]), 201, dtype=np.float64)
@@ -5937,10 +5939,44 @@ def _run_diagnostics(
     # --- 7B. Density Plot ---
     if opts.density_plot:
         log_x = opts.density_plot_x_axis_transformation == "log"
-        merge_d = opts.density_plot_merge_plots_across_distributions and len({e.dist for e in entries}) > 1
-        d_groups: list[tuple[str, list[_FitEntry]]] = [("", entries)] if merge_d else [
-            (f"{e.dist_label}" if len(entries) > 1 else "", [e]) for e in entries
-        ]
+        multi_sub_d = len({e.subgroup_key for e in entries}) > 1
+        multi_dist_d = len({e.dist for e in entries}) > 1
+        multi_mod_d = len({e.model_idx for e in entries}) > 1
+        merge_d = opts.density_plot_merge_plots_across_distributions and multi_dist_d
+        d_groups: list[tuple[str, list[_FitEntry]]] = []
+        if merge_d:
+            by_sm: dict[tuple[str, int], list[_FitEntry]] = {}
+            sm_order: list[tuple[str, int]] = []
+            for e in entries:
+                key = (e.subgroup_key, e.model_idx)
+                if key not in by_sm:
+                    sm_order.append(key)
+                    by_sm[key] = []
+                by_sm[key].append(e)
+            for key in sm_order:
+                grp = by_sm[key]
+                lbl = " | ".join(
+                    p
+                    for p in [
+                        grp[0].subgroup_label if multi_sub_d else "",
+                        grp[0].model_title if multi_mod_d else "",
+                    ]
+                    if p
+                )
+                d_groups.append((lbl, grp))
+        else:
+            for e in entries:
+                lbl = " | ".join(
+                    p
+                    for p in [
+                        e.subgroup_label if multi_sub_d else "",
+                        e.dist_label if multi_dist_d else "",
+                        e.model_title if multi_mod_d else "",
+                    ]
+                    if p
+                )
+                d_groups.append((lbl, [e]))
+
         for dg_idx, (dg_lbl, dg_entries) in enumerate(d_groups):
             tu_dg = dg_entries[0].fit.get("time_unit") if (dg_entries and dg_entries[0].fit is not None) else None
             first_df, first_w = df_for_entry(dg_entries[0])
@@ -5948,17 +5984,9 @@ def _run_diagnostics(
             pos_t = times_obs[np.isfinite(times_obs) & (times_obs > 0.0)]
             if len(pos_t) == 0:
                 continue
-            tmin, tmax = float(np.min(pos_t)), float(np.max(pos_t))
-            if tmax <= tmin:
-                tmin, tmax = tmin * 0.8, tmax * 1.2
-            t_grid = np.exp(np.linspace(math.log(max(tmin, 1e-8)), math.log(tmax), 120)) if log_x else np.linspace(0.0, tmax * 1.05, 120)
 
-            layers: list[alt.Chart] = []
-            x_title = format_time_label("Time (log scale)" if log_x else "Time", tu_dg)
-            y_title = "Density"
-            x_scale = alt.Scale(type="log") if log_x else alt.Scale(type="linear")
-
-            # Optional KM-weighted observed density histogram (matches .sapmObservedDensity!)
+            # Compute optional KM-weighted observed histogram first so t_grid spans histogram bounds too
+            hist_data: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
             if opts.density_plot_observed_data and opts.censoring_type == "right":
                 t_raw = col_to_float_array(first_df[opts.time_to_event], duration_unit=tu_dg)
                 e_raw = recode_event_indicator(first_df[opts.event_status], opts.event_indicator)
@@ -5967,7 +5995,11 @@ def _run_diagnostics(
                     t_vals = np.log(t_raw[ok_h]) if log_x else t_raw[ok_h]
                     w_int = np.maximum(np.round(first_w[ok_h]).astype(np.int64), 1)
                     t_rep = np.repeat(t_vals, w_int)
-                    edges = _compute_histogram_bins(t_rep, opts.density_plot_observed_data_bin_width_type, opts.density_plot_observed_data_number_of_bins)
+                    edges = _compute_histogram_bins(
+                        t_rep,
+                        opts.density_plot_observed_data_bin_width_type,
+                        opts.density_plot_observed_data_number_of_bins,
+                    )
                     if not log_x:
                         edges = np.maximum(edges, 0.0)
                         edges = np.unique(edges)
@@ -5982,16 +6014,21 @@ def _run_diagnostics(
                         dens_h = bin_probs / np.maximum(np.diff(edges), 1e-12)
                         x0 = np.exp(edges[:-1]) if log_x else edges[:-1]
                         x1 = np.exp(edges[1:]) if log_x else edges[1:]
-                        hdf = pl.DataFrame({"bin_start": x0.tolist(), "bin_end": x1.tolist(), "dens": dens_h.tolist()})
-                        layers.append(
-                            alt.Chart(hdf)
-                            .mark_bar(opacity=0.35, clip=True)
-                            .encode(
-                                x=alt.X("bin_start:Q", bin=alt.Bin(binned=True), title=x_title, scale=x_scale),
-                                x2=alt.X2("bin_end:Q"),
-                                y=alt.Y("dens:Q", title=y_title),
-                            )
-                        )
+                        hist_data = (x0, x1, dens_h)
+
+            x_span_pts = [pos_t]
+            if hist_data is not None:
+                x_span_pts.extend([hist_data[0], hist_data[1]])
+            x_all_raw = np.concatenate(x_span_pts)
+            x_all_fin = x_all_raw[np.isfinite(x_all_raw) & (x_all_raw > 0.0 if log_x else x_all_raw >= 0.0)]
+            tmin, tmax = float(np.min(x_all_fin)), float(np.max(x_all_fin))
+            if tmax <= tmin:
+                tmin, tmax = (tmin * 0.8, tmax * 1.2) if log_x else (max(0.0, tmin - 0.5), tmax + 0.5)
+            t_grid = (
+                np.exp(np.linspace(math.log(max(tmin, 1e-8)), math.log(tmax), 120))
+                if log_x
+                else np.linspace(0.0, tmax * 1.05, 120)
+            )
 
             curve_rows: list[dict[str, Any]] = []
             mtype_d = "log_density" if log_x else "density"
@@ -6024,6 +6061,51 @@ def _run_diagnostics(
                             "series": e.dist_label,
                         })
 
+            x_title = format_time_label("Time (log scale)" if log_x else "Time", tu_dg)
+            y_title = "Density"
+
+            # Tight enclosing X-axis domain & ticks (prevents log scale snapping to 1000 & spine cutoffs)
+            if log_x:
+                x_dom, x_ticks = nice_log_domain_and_ticks(max(tmin, 1e-8), float(np.max(t_grid)))
+                x_scale = alt.Scale(type="log", domain=x_dom, nice=False)
+                x_axis = alt.Axis(values=x_ticks, title=x_title)
+            else:
+                x_hi_lin = max(float(np.max(t_grid)), tmax)
+                x_ticks = [float(v) for v in jg.pretty_breaks(0.0, x_hi_lin, n=6)]
+                x_dom = [min(0.0, x_ticks[0]), max(x_hi_lin, x_ticks[-1])]
+                x_scale = alt.Scale(domain=x_dom, zero=True, nice=False)
+                x_axis = alt.Axis(values=x_ticks, title=x_title)
+
+            # Enclosing Y-axis domain & ticks across histogram bars, fitted curves, and optional CIs
+            y_est_vals: list[float] = [0.0]
+            if hist_data is not None:
+                y_est_vals.extend(float(v) for v in hist_data[2] if math.isfinite(float(v)))
+            if curve_rows:
+                y_est_vals.extend(float(r["y"]) for r in curve_rows if math.isfinite(float(r["y"])))
+            y_lo_ci = [float(r["lcl"]) for r in curve_rows if r["lcl"] is not None] if opts.density_plot_confidence_intervals else None
+            y_hi_ci = [float(r["ucl"]) for r in curve_rows if r["ucl"] is not None] if opts.density_plot_confidence_intervals else None
+            _, y_hi_lim = plot_estimate_range(y_est_vals, y_lo_ci, y_hi_ci, bounded=False)
+            if not math.isfinite(y_hi_lim) or y_hi_lim <= 0.0:
+                y_hi_lim = 1.0
+            y_ticks = [float(v) for v in jg.pretty_breaks(0.0, y_hi_lim, n=5)]
+            y_dom = [0.0, max(y_hi_lim, y_ticks[-1])]
+            y_scale = alt.Scale(domain=y_dom, zero=True, nice=False)
+            y_axis = alt.Axis(values=y_ticks, title=y_title)
+
+            layers: list[alt.Chart] = []
+            if hist_data is not None:
+                x0, x1, dens_h = hist_data
+                hdf = pl.DataFrame({"bin_start": x0.tolist(), "bin_end": x1.tolist(), "dens": dens_h.tolist()})
+                layers.append(
+                    alt.Chart(hdf)
+                    .mark_bar(opacity=0.35, clip=True)
+                    .encode(
+                        x=alt.X("bin_start:Q", bin=alt.Bin(binned=True), title=x_title, scale=x_scale, axis=x_axis),
+                        x2=alt.X2("bin_end:Q"),
+                        y=alt.Y("dens:Q", title=y_title, scale=y_scale, axis=y_axis),
+                    )
+                )
+
             if curve_rows:
                 cdf = pl.DataFrame(curve_rows)
                 s_dom = list(dict.fromkeys(r["series"] for r in curve_rows))
@@ -6039,8 +6121,8 @@ def _run_diagnostics(
                             alt.Chart(ci_d)
                             .mark_area(opacity=0.2, clip=True)
                             .encode(
-                                x=alt.X("x:Q", title=x_title, scale=x_scale),
-                                y=alt.Y("lcl:Q", title=y_title),
+                                x=alt.X("x:Q", title=x_title, scale=x_scale, axis=x_axis),
+                                y=alt.Y("lcl:Q", title=y_title, scale=y_scale, axis=y_axis),
                                 y2="ucl:Q",
                                 color=col_enc,
                                 detail="series:N",
@@ -6050,8 +6132,8 @@ def _run_diagnostics(
                     alt.Chart(cdf)
                     .mark_line(strokeWidth=2.0, clip=True)
                     .encode(
-                        x=alt.X("x:Q", title=x_title, scale=x_scale),
-                        y=alt.Y("y:Q", title=y_title),
+                        x=alt.X("x:Q", title=x_title, scale=x_scale, axis=x_axis),
+                        y=alt.Y("y:Q", title=y_title, scale=y_scale, axis=y_axis),
                         color=col_enc,
                         detail="series:N",
                     )

@@ -47,6 +47,8 @@ from ._common import (
     resolve_primary_dataset,
     resolve_time_unit_for_columns,
     safe_float,
+    nice_log_domain_and_ticks,
+    plot_estimate_range,
     slug,
     unconstrained_to_param,
 )
@@ -4914,11 +4916,10 @@ def _build_density_plot(
     tu_dp = records[0]["fit"].get("time_unit") if (records and records[0].get("fit")) else None
     x_title = format_time_label("Time (log scale)" if log_x else "Time", tu_dp)
     y_title = "Density"
-    x_scale = alt.Scale(type="log") if log_x else alt.Scale(type="linear")
     multi_dist = len(records) > 1
 
-    layers: list[alt.Chart] = []
     first_fit = records[0]["fit"]
+    hist_df: pl.DataFrame | None = None
     if opts.densityPlotObservedData and opts.censoringType == "right" and first_fit["event"] is not None:
         hist_df = _km_observed_histogram(
             first_fit["t1"],
@@ -4928,21 +4929,6 @@ def _build_density_plot(
             bin_rule=opts.densityPlotObservedDataBinWidthType,
             n_bins=opts.densityPlotObservedDataNumberOfBins,
         )
-        if hist_df is not None and hist_df.height > 0:
-            layers.append(
-                alt.Chart(hist_df)
-                .mark_bar(opacity=0.35, clip=True)
-                .encode(
-                    x=alt.X("bin_start:Q", bin=alt.Bin(binned=True), title=x_title, scale=x_scale),
-                    x2=alt.X2("bin_end:Q"),
-                    y=alt.Y("density:Q", title=y_title),
-                    tooltip=[
-                        alt.Tooltip("bin_start:Q", title="From", format=".4g"),
-                        alt.Tooltip("bin_end:Q", title="To", format=".4g"),
-                        alt.Tooltip("density:Q", title="Observed density", format=".4g"),
-                    ],
-                )
-            )
 
     curve_rows: list[dict[str, Any]] = []
     ci_rows: list[dict[str, Any]] = []
@@ -4980,13 +4966,59 @@ def _build_density_plot(
     if not curve_rows:
         return None
 
+    x_vals_all: list[float] = [float(r["time"]) for r in curve_rows if math.isfinite(float(r["time"]))]
+    y_vals_all: list[float] = [0.0, *(float(r["density"]) for r in curve_rows if math.isfinite(float(r["density"])))]
+    if hist_df is not None and hist_df.height > 0:
+        x_vals_all.extend(float(v) for v in hist_df["bin_start"].to_list() if v is not None and math.isfinite(float(v)))
+        x_vals_all.extend(float(v) for v in hist_df["bin_end"].to_list() if v is not None and math.isfinite(float(v)))
+        y_vals_all.extend(float(v) for v in hist_df["density"].to_list() if v is not None and math.isfinite(float(v)))
+
+    if log_x:
+        pos_x = [v for v in x_vals_all if v > 0.0]
+        x_dom, x_ticks = nice_log_domain_and_ticks(min(pos_x) if pos_x else 0.1, max(pos_x) if pos_x else 10.0)
+        x_scale = alt.Scale(type="log", domain=x_dom, nice=False)
+        x_axis = alt.Axis(values=x_ticks, title=x_title)
+    else:
+        x_hi_lin = max(x_vals_all) if x_vals_all else 1.0
+        x_ticks = [float(v) for v in jg.pretty_breaks(0.0, x_hi_lin, n=6)]
+        x_dom = [min(0.0, x_ticks[0]), max(x_hi_lin, x_ticks[-1])]
+        x_scale = alt.Scale(domain=x_dom, zero=True, nice=False)
+        x_axis = alt.Axis(values=x_ticks, title=x_title)
+
+    ci_lo_list = [float(r["lo"]) for r in ci_rows] if ci_rows else None
+    ci_hi_list = [float(r["hi"]) for r in ci_rows] if ci_rows else None
+    _, y_hi_lim = plot_estimate_range(y_vals_all, ci_lo_list, ci_hi_list, bounded=False)
+    if not math.isfinite(y_hi_lim) or y_hi_lim <= 0.0:
+        y_hi_lim = 1.0
+    y_ticks = [float(v) for v in jg.pretty_breaks(0.0, y_hi_lim, n=5)]
+    y_dom = [0.0, max(y_hi_lim, y_ticks[-1])]
+    y_scale = alt.Scale(domain=y_dom, zero=True, nice=False)
+    y_axis = alt.Axis(values=y_ticks, title=y_title)
+
+    layers: list[alt.Chart] = []
+    if hist_df is not None and hist_df.height > 0:
+        layers.append(
+            alt.Chart(hist_df)
+            .mark_bar(opacity=0.35, clip=True)
+            .encode(
+                x=alt.X("bin_start:Q", bin=alt.Bin(binned=True), title=x_title, scale=x_scale, axis=x_axis),
+                x2=alt.X2("bin_end:Q"),
+                y=alt.Y("density:Q", title=y_title, scale=y_scale, axis=y_axis),
+                tooltip=[
+                    alt.Tooltip("bin_start:Q", title="From", format=".4g"),
+                    alt.Tooltip("bin_end:Q", title="To", format=".4g"),
+                    alt.Tooltip("density:Q", title="Observed density", format=".4g"),
+                ],
+            )
+        )
+
     c_scale = _color_scale(opts.colorPalette, series_order)
     leg = _legend_cfg(opts.plotLegend, "Distribution") if multi_dist else None
     if ci_rows:
         df_ci = pl.DataFrame(ci_rows)
         enc_dci: dict[str, Any] = {
-            "x": alt.X("time:Q", title=x_title, scale=x_scale),
-            "y": alt.Y("lo:Q", title=y_title),
+            "x": alt.X("time:Q", title=x_title, scale=x_scale, axis=x_axis),
+            "y": alt.Y("lo:Q", title=y_title, scale=y_scale, axis=y_axis),
             "y2": alt.Y2("hi:Q"),
         }
         if multi_dist:
@@ -4995,8 +5027,8 @@ def _build_density_plot(
 
     df_c = pl.DataFrame(curve_rows)
     enc_l: dict[str, Any] = {
-        "x": alt.X("time:Q", title=x_title, scale=x_scale),
-        "y": alt.Y("density:Q", title=y_title),
+        "x": alt.X("time:Q", title=x_title, scale=x_scale, axis=x_axis),
+        "y": alt.Y("density:Q", title=y_title, scale=y_scale, axis=y_axis),
         "tooltip": [
             alt.Tooltip("series:N", title="Series"),
             alt.Tooltip("time:Q", title="Time", format=".4g"),

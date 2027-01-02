@@ -1262,3 +1262,168 @@ def turnbull_fit(
         "surv": surv[fin_mask],
         "prob": pr[fin_mask],
     }
+
+
+# ---------------------------------------------------------------------------
+# Plot Axis Range & Nice Log-Scale Helpers
+# ---------------------------------------------------------------------------
+
+
+def nice_log_domain_and_ticks(lo: float, hi: float) -> tuple[list[float], list[float]]:
+    """Compute tight enclosing 1-2-5 log-scale `(domain, ticks)` so Vega-Lite neither
+    over-extends to the next power of 10 nor clips data past range-frame axis spines.
+    """
+    if not (math.isfinite(lo) and lo > 0.0):
+        lo = 0.1
+    if not (math.isfinite(hi) and hi > 0.0):
+        hi = max(lo * 10.0, 1.0)
+    if hi <= lo:
+        lo = lo * 0.5
+        hi = hi * 2.0
+
+    exp_lo = int(math.floor(math.log10(lo))) - 1
+    exp_hi = int(math.ceil(math.log10(hi))) + 1
+
+    cands_125: list[float] = []
+    for e in range(exp_lo, exp_hi + 1):
+        base = 10.0 ** e
+        for m in (1.0, 2.0, 5.0):
+            cands_125.append(float(f"{m * base:.12g}"))
+    cands_125 = sorted(set(v for v in cands_125 if v > 0.0))
+
+    below = [c for c in cands_125 if c <= lo * (1.0 + 1e-9)]
+    above = [c for c in cands_125 if c >= hi * (1.0 - 1e-9)]
+    dom_lo = below[-1] if below else cands_125[0]
+    dom_hi = above[0] if above else cands_125[-1]
+
+    ticks = [c for c in cands_125 if dom_lo * (1.0 - 1e-9) <= c <= dom_hi * (1.0 + 1e-9)]
+    if len(ticks) < 4:
+        cands_fine: list[float] = []
+        for e in range(exp_lo, exp_hi + 1):
+            base = 10.0 ** e
+            for m in (1.0, 1.5, 2.0, 3.0, 5.0, 7.0):
+                v = float(f"{m * base:.12g}")
+                if dom_lo * (1.0 - 1e-9) <= v <= dom_hi * (1.0 + 1e-9):
+                    cands_fine.append(v)
+        ticks = sorted(set([dom_lo, dom_hi, *cands_fine]))
+    elif len(ticks) > 9:
+        p10 = [
+            float(f"{10.0 ** e:.12g}")
+            for e in range(exp_lo, exp_hi + 1)
+            if dom_lo * (1.0 - 1e-9) <= 10.0 ** e <= dom_hi * (1.0 + 1e-9)
+        ]
+        # Keep endpoints plus interior powers of 10 that aren't crowded against endpoints
+        kept: list[float] = [dom_lo]
+        for v in p10:
+            if (
+                math.log10(v) - math.log10(dom_lo) > 0.16
+                and math.log10(dom_hi) - math.log10(v) > 0.16
+            ):
+                kept.append(v)
+        if dom_hi > dom_lo:
+            kept.append(dom_hi)
+        ticks = sorted(set(kept))
+
+    return [float(dom_lo), float(dom_hi)], [float(t) for t in ticks]
+
+
+def plot_estimate_range(
+    estimate: Sequence[float] | np.ndarray,
+    l_ci: Sequence[float] | np.ndarray | None = None,
+    u_ci: Sequence[float] | np.ndarray | None = None,
+    *,
+    bounded: bool = False,
+    trim_lower: bool = False,
+    at: Sequence[float] | np.ndarray | None = None,
+    group: Sequence[Any] | np.ndarray | None = None,
+    max_pad_factor: float = 3.0,
+) -> tuple[float, float]:
+    """Compute a robust y-axis range that keeps all estimates and well-behaved CI ribbons
+    unclipped while still safeguarding against genuinely exploding asymptotic CI tails.
+    """
+    est = np.asarray(estimate, dtype=np.float64).ravel()
+    est_fin = est[np.isfinite(est)]
+    lo_arr = np.asarray(l_ci, dtype=np.float64).ravel() if l_ci is not None else np.empty(0, dtype=np.float64)
+    hi_arr = np.asarray(u_ci, dtype=np.float64).ravel() if u_ci is not None else np.empty(0, dtype=np.float64)
+
+    lo_fin = lo_arr[np.isfinite(lo_arr)]
+    hi_fin = hi_arr[np.isfinite(hi_arr)]
+    all_parts = [p for p in (est_fin, lo_fin, hi_fin) if len(p) > 0]
+    if not all_parts:
+        return (0.0, 1.0)
+
+    all_vals = np.concatenate(all_parts)
+    full_lo = float(np.min(all_vals))
+    full_hi = float(np.max(all_vals))
+    if bounded or (len(lo_fin) == 0 and len(hi_fin) == 0):
+        return (full_lo, full_hi)
+
+    # Compute optional time-interval weights per (group, at) curve
+    node_w: np.ndarray | None = None
+    if at is not None:
+        at_arr = np.asarray(at, dtype=np.float64).ravel()
+        n_at = len(at_arr)
+        if n_at > 0 and (len(lo_arr) == n_at or len(hi_arr) == n_at):
+            grp_arr = np.zeros(n_at, dtype=object) if group is None else np.asarray(group, dtype=object).ravel()
+            node_w = np.zeros(n_at, dtype=np.float64)
+            has_ci = np.zeros(n_at, dtype=bool)
+            if len(lo_arr) == n_at:
+                has_ci |= np.isfinite(lo_arr)
+            if len(hi_arr) == n_at:
+                has_ci |= np.isfinite(hi_arr)
+            valid_idx = np.flatnonzero(np.isfinite(at_arr) & has_ci)
+            if len(valid_idx) > 0:
+                by_grp: dict[Any, list[int]] = {}
+                for i in valid_idx.tolist():
+                    by_grp.setdefault(grp_arr[i], []).append(i)
+                for idxs in by_grp.values():
+                    idx_np = np.asarray(idxs, dtype=np.int64)
+                    ord_local = np.argsort(at_arr[idx_np], kind="mergesort")
+                    idx_s = idx_np[ord_local]
+                    gaps = np.diff(at_arr[idx_s])
+                    tot_gap = float(np.sum(gaps))
+                    if len(gaps) == 0 or tot_gap <= 0.0:
+                        node_w[idx_s] = 1.0 / len(idx_s)
+                    else:
+                        left_g = np.concatenate([[0.0], gaps])
+                        right_g = np.concatenate([gaps, [0.0]])
+                        node_w[idx_s] = (left_g + right_g) / (2.0 * tot_gap)
+
+    def _w_quantile(vals: np.ndarray, weights: np.ndarray | None, q: float) -> float:
+        fin = np.isfinite(vals)
+        if weights is not None and len(weights) == len(vals):
+            fin &= weights > 0.0
+            v = vals[fin]
+            w = weights[fin]
+        else:
+            v = vals[fin]
+            w = np.ones(len(v), dtype=np.float64)
+        if len(v) == 0:
+            return float("nan")
+        order = np.argsort(v, kind="mergesort")
+        vs = v[order]
+        cw = np.cumsum(w[order])
+        cw /= cw[-1]
+        hit = np.flatnonzero(cw >= q)
+        return float(vs[int(hit[0])] if len(hit) > 0 else vs[-1])
+
+    q_lo = _w_quantile(lo_arr, node_w, 0.025 if trim_lower else 0.0) if len(lo_fin) > 0 else full_lo
+    q_hi = _w_quantile(hi_arr, node_w, 0.975 if trim_lower else 0.95) if len(hi_fin) > 0 else full_hi
+    if not math.isfinite(q_lo):
+        q_lo = full_lo
+    if not math.isfinite(q_hi):
+        q_hi = full_hi
+
+    if len(est_fin) > 0:
+        est_lo = float(np.min(est_fin))
+        est_hi = float(np.max(est_fin))
+        span = est_hi - est_lo
+        if span <= 0.0:
+            span = max(abs(est_lo), abs(est_hi), 1.0)
+        pad = max_pad_factor * span
+        lim_lo = min(est_lo, max(full_lo, min(q_lo, est_lo - pad))) if trim_lower else min(est_lo, full_lo)
+        lim_hi = max(est_hi, min(full_hi, max(q_hi, est_hi + pad)))
+    else:
+        lim_lo, lim_hi = min(q_lo, full_hi), max(q_hi, full_lo)
+
+    return (float(lim_lo), float(lim_hi))

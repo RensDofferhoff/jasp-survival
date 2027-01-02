@@ -1996,7 +1996,9 @@ def _build_probability_chart(
         raise ValueError("No finite quantile residuals are available for the probability plot.")
 
     df_plot = pl.DataFrame(rows)
-    axis_kw = alt.Axis(grid=bool(opts.probabilityPlotGrid))
+    # Keep grid styling theme-free (dark theme gridColor/gridOpacity comes from @jasp/results-core)
+    # and use a moderate tickCount so gridlines match Classic's clean spacing.
+    axis_kw = alt.Axis(grid=bool(opts.probabilityPlotGrid), tickCount=5)
     x_enc = alt.X("theoretical:Q", title=x_title, scale=x_scale, axis=axis_kw)
     y_enc = alt.Y("observed:Q", title=y_title, scale=y_scale, axis=axis_kw)
 

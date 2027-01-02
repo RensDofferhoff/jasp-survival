@@ -25,6 +25,8 @@ from ._common import (
     format_time_label,
     is_whole_number,
     kaplan_meier_fit,
+    nice_log_domain_and_ticks,
+    plot_estimate_range,
     recode_event_indicator,
     resolve_time_unit_for_columns,
     safe_float,
@@ -3309,52 +3311,153 @@ def _cox_residuals_step(cox_res: dict[str, Any], residual_type: str) -> dict[str
 # ---------------------------------------------------------------------------
 
 
+def _format_zph_time_tick(val: float) -> str:
+    """Format an interpolated event-time tick label cleanly (3 significant digits, no trailing junk)."""
+    if not math.isfinite(val):
+        return ""
+    if abs(val) >= 100.0:
+        rounded = round(val, 1)
+        return f"{rounded:.0f}" if abs(rounded - round(rounded)) < 1e-6 else f"{rounded:.1f}"
+    if abs(val) >= 10.0:
+        return f"{val:.3g}"
+    return f"{val:.3g}"
+
+
 def _build_zph_plot(item: dict[str, Any], *, time_unit: str | None = None) -> alt.LayerChart | alt.Chart:
     """Build Grambsch-Therneau `Beta(t)` proportional hazards diagnostic plot."""
-    x_pts = item["x"]
-    y_pts = item["y"]
-    t_pts = item["time"]
-    transform = item["transform"]
+    x_pts = np.asarray(item["x"], dtype=np.float64)
+    y_pts = np.asarray(item["y"], dtype=np.float64)
+    t_pts = np.asarray(item["time"], dtype=np.float64)
+    transform = str(item["transform"])
     x_title = format_time_label("Time (log scale)" if transform == "log" else "Time", time_unit)
     time_tt = format_time_label("Time", time_unit)
     y_title = "Beta(t)"
 
-    # For log transform, display exp(x) on log axis matching R `plot.cox.zph`
+    # 1. X-axis transform, domain, and actual-Time tick label mapping
     if transform == "log":
         x_disp = np.exp(x_pts)
-        pred_x = np.exp(item["pred_x"]) if "pred_x" in item else None
-        x_scale = alt.Scale(type="log")
+        pred_x = np.exp(np.asarray(item["pred_x"], dtype=np.float64)) if "pred_x" in item else None
+        all_x = np.concatenate([x_disp, pred_x]) if pred_x is not None and len(pred_x) > 0 else x_disp
+        pos_x = all_x[np.isfinite(all_x) & (all_x > 0.0)]
+        if len(pos_x) > 0:
+            x_dom, x_ticks = nice_log_domain_and_ticks(float(np.min(pos_x)), float(np.max(pos_x)))
+            x_scale = alt.Scale(type="log", domain=x_dom, nice=False)
+            x_axis = alt.Axis(values=x_ticks, title=x_title)
+        else:
+            x_scale = alt.Scale(type="log")
+            x_axis = alt.Axis(title=x_title)
     else:
         x_disp = x_pts
-        pred_x = item.get("pred_x")
-        x_scale = alt.Scale()
+        pred_x = np.asarray(item["pred_x"], dtype=np.float64) if "pred_x" in item else None
+        all_x = np.concatenate([x_disp, pred_x]) if pred_x is not None and len(pred_x) > 0 else x_disp
+        fin_x = all_x[np.isfinite(all_x)]
+        x_lo, x_hi = (float(np.min(fin_x)), float(np.max(fin_x))) if len(fin_x) > 0 else (0.0, 1.0)
+        if x_hi <= x_lo:
+            x_lo, x_hi = x_lo - 0.5, x_hi + 0.5
+
+        if transform in ("km", "rank"):
+            # Map evenly-spaced transformed-x positions back to actual Time values (matching R `plot.cox.zph`)
+            fin_pair = np.isfinite(x_pts) & np.isfinite(t_pts)
+            xf_p = x_pts[fin_pair]
+            tf_p = t_pts[fin_pair]
+            if len(xf_p) >= 2:
+                ord_p = np.argsort(xf_p, kind="mergesort")
+                xs_p = xf_p[ord_p]
+                ts_p = tf_p[ord_p]
+                # Keep first occurrence per unique transformed x
+                keep_u = np.concatenate([[True], np.diff(xs_p) > 1e-12])
+                xu = xs_p[keep_u]
+                tu = ts_p[keep_u]
+            else:
+                xu, tu = xf_p, tf_p
+
+            if len(xu) >= 2:
+                tick_x = np.linspace(float(xu[0]), float(xu[-1]), 5)
+                tick_t = np.interp(tick_x, xu, tu)
+                expr_parts = []
+                for tx, tt in zip(tick_x.tolist(), tick_t.tolist()):
+                    lbl = _format_zph_time_tick(tt).replace("'", "\\'")
+                    expr_parts.append(f"abs(datum.value - {tx:.8f}) < 1e-4 ? '{lbl}'")
+                label_expr = " : ".join(expr_parts) + " : format(datum.value, '.2f')"
+                x_dom = [min(x_lo, float(tick_x[0])), max(x_hi, float(tick_x[-1]))]
+                x_scale = alt.Scale(domain=x_dom, zero=False, nice=False)
+                x_axis = alt.Axis(values=[float(v) for v in tick_x], labelExpr=label_expr, title=x_title)
+            else:
+                x_ticks = jg.pretty_breaks(x_lo, x_hi, n=5)
+                x_dom = [min(x_lo, float(x_ticks[0])), max(x_hi, float(x_ticks[-1]))]
+                x_scale = alt.Scale(domain=x_dom, zero=False, nice=False)
+                x_axis = alt.Axis(values=[float(v) for v in x_ticks], title=x_title)
+        else:
+            x_ticks = jg.pretty_breaks(x_lo, x_hi, n=5)
+            x_dom = [min(x_lo, float(x_ticks[0])), max(x_hi, float(x_ticks[-1]))]
+            x_scale = alt.Scale(domain=x_dom, zero=False, nice=False)
+            x_axis = alt.Axis(values=[float(v) for v in x_ticks], title=x_title)
+
+    # 2. Y-axis domain snapped to pretty ticks enclosing both points and smooth CI ribbon
+    has_smooth = pred_x is not None and "yhat" in item and len(pred_x) > 0
+    est_parts = [y_pts]
+    lo_ci_arr: np.ndarray | None = None
+    hi_ci_arr: np.ndarray | None = None
+    if has_smooth:
+        yhat_arr = np.asarray(item["yhat"], dtype=np.float64)
+        lo_ci_arr = np.asarray(item["ylow"], dtype=np.float64)
+        hi_ci_arr = np.asarray(item["yup"], dtype=np.float64)
+        est_parts.append(yhat_arr)
+
+    y_lo, y_hi = plot_estimate_range(
+        np.concatenate(est_parts),
+        lo_ci_arr,
+        hi_ci_arr,
+        bounded=False,
+        trim_lower=True,
+        at=pred_x if has_smooth else None,
+    )
+    if y_hi <= y_lo:
+        y_lo, y_hi = y_lo - 0.5, y_hi + 0.5
+    y_ticks = jg.pretty_breaks(y_lo, y_hi, n=5)
+    y_dom = [min(y_lo, float(y_ticks[0])), max(y_hi, float(y_ticks[-1]))]
+    y_scale = alt.Scale(domain=y_dom, zero=False, nice=False)
+    y_axis = alt.Axis(values=[float(v) for v in y_ticks], title=y_title)
 
     layers: list[alt.Chart] = []
 
-    if pred_x is not None and "yhat" in item and len(pred_x) > 0:
+    if has_smooth:
+        assert pred_x is not None and lo_ci_arr is not None and hi_ci_arr is not None
+        yhat_arr = np.asarray(item["yhat"], dtype=np.float64)
+        lo_clip = np.clip(lo_ci_arr, y_dom[0], y_dom[1])
+        hi_clip = np.clip(hi_ci_arr, y_dom[0], y_dom[1])
         df_band = pl.DataFrame(
             {
                 "x": [float(v) for v in pred_x],
-                "yhat": [float(v) for v in item["yhat"]],
-                "ylow": [float(v) for v in item["ylow"]],
-                "yup": [float(v) for v in item["yup"]],
+                "yhat": [float(v) for v in yhat_arr],
+                "ylow": [float(v) for v in lo_clip],
+                "yup": [float(v) for v in hi_clip],
             }
         )
         layers.append(
             alt.Chart(df_band)
             .mark_area(opacity=0.22, clip=True)
             .encode(
-                x=alt.X("x:Q", title=x_title, scale=x_scale),
-                y=alt.Y("ylow:Q", title=y_title),
+                x=alt.X("x:Q", title=x_title, scale=x_scale, axis=x_axis),
+                y=alt.Y("ylow:Q", title=y_title, scale=y_scale, axis=y_axis),
                 y2=alt.Y2("yup:Q"),
             )
         )
+
+    if y_dom[0] <= 0.0 <= y_dom[1]:
+        layers.append(
+            alt.Chart(pl.DataFrame({"y0": [0.0]}))
+            .mark_rule(strokeDash=[5, 4], strokeWidth=1.2, opacity=0.65, clip=True)
+            .encode(y=alt.Y("y0:Q", title=y_title, scale=y_scale, axis=y_axis))
+        )
+
+    if has_smooth:
         layers.append(
             alt.Chart(df_band)
             .mark_line(strokeWidth=2, clip=True)
             .encode(
-                x=alt.X("x:Q", title=x_title, scale=x_scale),
-                y=alt.Y("yhat:Q", title=y_title),
+                x=alt.X("x:Q", title=x_title, scale=x_scale, axis=x_axis),
+                y=alt.Y("yhat:Q", title=y_title, scale=y_scale, axis=y_axis),
             )
         )
 
@@ -3369,8 +3472,8 @@ def _build_zph_plot(item: dict[str, Any], *, time_unit: str | None = None) -> al
         alt.Chart(df_pts)
         .mark_circle(size=45, opacity=0.75, clip=True)
         .encode(
-            x=alt.X("x:Q", title=x_title, scale=x_scale),
-            y=alt.Y("y:Q", title=y_title),
+            x=alt.X("x:Q", title=x_title, scale=x_scale, axis=x_axis),
+            y=alt.Y("y:Q", title=y_title, scale=y_scale, axis=y_axis),
             tooltip=[
                 alt.Tooltip("time:Q", title=time_tt, format=".3f"),
                 alt.Tooltip("y:Q", title="Beta(t)", format=".4f"),
@@ -3388,7 +3491,8 @@ def _build_residual_scatter(
     x_label: str,
     y_label: str,
     is_discrete: bool = False,
-) -> alt.Chart:
+    zero_line: bool = True,
+) -> alt.Chart | alt.LayerChart:
     """Theme-free Vega-Lite v6 residual scatter plot with `_row_id` point brushing."""
     fin = np.isfinite(x) & np.isfinite(y)
     xf = x[fin]
@@ -3403,52 +3507,100 @@ def _build_residual_scatter(
             .properties(width=450, height=320)
         )
 
+    y_lo = float(np.min(yf))
+    y_hi = float(np.max(yf))
+    if zero_line:
+        y_lo = min(y_lo, 0.0)
+        y_hi = max(y_hi, 0.0)
+    if y_hi <= y_lo:
+        y_lo, y_hi = y_lo - 0.5, y_hi + 0.5
+    y_ticks = jg.pretty_breaks(y_lo, y_hi, n=5)
+    y_dom = [min(y_lo, float(y_ticks[0])), max(y_hi, float(y_ticks[-1]))]
+    y_scale = alt.Scale(domain=y_dom, zero=False, nice=False)
+    y_axis = alt.Axis(values=[float(v) for v in y_ticks], title=y_label)
+
     sel = alt.selection_point(name="jasp_select", fields=["_row_id"], toggle=True)
 
     if is_discrete:
-        # Deterministic jitter around discrete level values (matching R `position_jitter(seed=1)`)
+        uniq_vals = np.unique(xf)
+        lbls = [
+            str(int(round(float(v)))) if abs(float(v) - round(float(v))) < 1e-9 else f"{float(v):g}"
+            for v in uniq_vals
+        ]
+        val_to_pos = {float(v): float(idx + 1) for idx, v in enumerate(uniq_vals)}
+        val_to_lbl = {float(v): lbls[idx] for idx, v in enumerate(uniq_vals)}
+        pos_arr = np.array([val_to_pos[float(v)] for v in xf], dtype=np.float64)
+        cat_list = [val_to_lbl[float(v)] for v in xf]
+
+        # Deterministic jitter around discrete level positions (matching R NG)
         rng = np.random.default_rng(1)
-        xj = xf + rng.uniform(-0.1, 0.1, size=len(xf))
+        xj = pos_arr + rng.uniform(-0.12, 0.12, size=len(xf))
+        tick_vals = [float(idx + 1) for idx in range(len(uniq_vals))]
+        expr_parts = [
+            f"datum.value == {int(tv)} ? '{lbl.replace(chr(39), chr(92) + chr(39))}'"
+            for tv, lbl in zip(tick_vals, lbls)
+        ]
+        label_expr = " : ".join(expr_parts) + " : ''"
+        x_scale = alt.Scale(domain=[0.5, float(len(uniq_vals)) + 0.5], zero=False, nice=False)
+        x_axis = alt.Axis(values=tick_vals, labelExpr=label_expr, title=x_label)
+
         df_p = pl.DataFrame(
             {
                 "x": xj.tolist(),
-                "x_raw": xf.tolist(),
+                "x_cat": cat_list,
                 "y": yf.tolist(),
                 "_row_id": rids,
             }
         )
-        return (
+        pts = (
             alt.Chart(df_p)
             .mark_circle(size=45, clip=True)
             .encode(
-                x=alt.X("x:Q", title=x_label),
-                y=alt.Y("y:Q", title=y_label),
+                x=alt.X("x:Q", title=x_label, scale=x_scale, axis=x_axis),
+                y=alt.Y("y:Q", title=y_label, scale=y_scale, axis=y_axis),
                 opacity=alt.condition(sel, alt.value(0.85), alt.value(0.2)),
                 tooltip=[
-                    alt.Tooltip("x_raw:Q", title=x_label, format=".3f"),
+                    alt.Tooltip("x_cat:N", title=x_label),
                     alt.Tooltip("y:Q", title=y_label, format=".4f"),
                 ],
             )
             .add_params(sel)
-            .properties(width=450, height=320)
+        )
+    else:
+        x_lo = float(np.min(xf))
+        x_hi = float(np.max(xf))
+        if x_hi <= x_lo:
+            x_lo, x_hi = x_lo - 0.5, x_hi + 0.5
+        x_ticks = jg.pretty_breaks(x_lo, x_hi, n=5)
+        x_dom = [min(x_lo, float(x_ticks[0])), max(x_hi, float(x_ticks[-1]))]
+        x_scale = alt.Scale(domain=x_dom, zero=False, nice=False)
+        x_axis = alt.Axis(values=[float(v) for v in x_ticks], title=x_label)
+
+        df_p = pl.DataFrame({"x": xf.tolist(), "y": yf.tolist(), "_row_id": rids})
+        pts = (
+            alt.Chart(df_p)
+            .mark_circle(size=45, clip=True)
+            .encode(
+                x=alt.X("x:Q", title=x_label, scale=x_scale, axis=x_axis),
+                y=alt.Y("y:Q", title=y_label, scale=y_scale, axis=y_axis),
+                opacity=alt.condition(sel, alt.value(0.85), alt.value(0.2)),
+                tooltip=[
+                    alt.Tooltip("x:Q", title=x_label, format=".3f"),
+                    alt.Tooltip("y:Q", title=y_label, format=".4f"),
+                ],
+            )
+            .add_params(sel)
         )
 
-    df_p = pl.DataFrame({"x": xf.tolist(), "y": yf.tolist(), "_row_id": rids})
-    return (
-        alt.Chart(df_p)
-        .mark_circle(size=45, clip=True)
-        .encode(
-            x=alt.X("x:Q", title=x_label),
-            y=alt.Y("y:Q", title=y_label),
-            opacity=alt.condition(sel, alt.value(0.85), alt.value(0.2)),
-            tooltip=[
-                alt.Tooltip("x:Q", title=x_label, format=".3f"),
-                alt.Tooltip("y:Q", title=y_label, format=".4f"),
-            ],
+    if zero_line and y_dom[0] <= 0.0 <= y_dom[1]:
+        rule = (
+            alt.Chart(pl.DataFrame({"y0": [0.0]}))
+            .mark_rule(strokeDash=[4, 4], strokeWidth=1.1, opacity=0.55, clip=True)
+            .encode(y=alt.Y("y0:Q", title=y_label, scale=y_scale, axis=y_axis))
         )
-        .add_params(sel)
-        .properties(width=450, height=320)
-    )
+        return alt.layer(rule, pts).properties(width=450, height=320)
+
+    return pts.properties(width=450, height=320)
 
 
 def _residual_display_name(residual_type: str) -> str:
@@ -4140,7 +4292,14 @@ def semi_parametric_survival_analysis(
                 sub_res.plot(
                     "residual_vs_predicted",
                     "Residuals vs. Predicted",
-                    _build_residual_scatter(vals, pred_surv, plot_rids, resid_label, "Predicted Survival"),
+                    _build_residual_scatter(
+                        vals,
+                        pred_surv,
+                        plot_rids,
+                        resid_label,
+                        "Predicted Survival",
+                        zero_line=False,
+                    ),
                     width=450,
                     height=320,
                 )

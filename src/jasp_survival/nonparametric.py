@@ -24,6 +24,8 @@ from ._common import (
     format_time_label,
     is_whole_number,
     kaplan_meier_fit,
+    nice_log_domain_and_ticks,
+    plot_estimate_range,
     recode_event_indicator,
     resolve_time_unit,
     safe_float,
@@ -694,6 +696,33 @@ def survival_plot_title(plot_type: str) -> str:
     }.get(plot_type, "Survival Plot")
 
 
+def _build_survival_legend(
+    plot_legend: str,
+    strata_title: str,
+    strata_order: Sequence[str],
+    plot_width: int,
+) -> alt.Legend | None:
+    """Build a non-truncating, width-respecting legend (wraps bottom/top legends into columns)."""
+    if plot_legend == "none":
+        return None
+    n_items = max(1, len(strata_order))
+    max_chars = max((len(s) for s in strata_order), default=10)
+    if plot_legend in ("bottom", "top"):
+        item_px = max_chars * 6.5 + 32.0
+        n_cols = max(1, min(n_items, int(plot_width // item_px)))
+        if n_items > 1 and n_cols == 1 and item_px <= plot_width * 0.56:
+            n_cols = 2
+        return alt.Legend(
+            orient=plot_legend,
+            title=strata_title,
+            direction="horizontal",
+            columns=n_cols,
+            labelLimit=0,
+            columnPadding=14,
+        )
+    return alt.Legend(orient=plot_legend, title=strata_title, labelLimit=0)
+
+
 def build_survival_plot(
     curves: Sequence[dict[str, Any]],
     *,
@@ -817,40 +846,77 @@ def build_survival_plot(
         }
     )
 
-    # Determine clean axis domains (trimming wild CI tails for unbounded plots like Classic .saPlotEstimateRange)
+    # Determine clean axis domains (keeping smooth CI ribbons unclipped while guarding explosions)
     x_min_raw = float(np.min(all_x_arr))
     x_min = x_min_raw if is_cloglog else min(0.0, x_min_raw)
     x_max = float(np.max(all_x_arr))
     if x_max <= x_min:
         x_max = x_min + 1.0
-    x_ticks = None if is_cloglog else jg.pretty_breaks(x_min, x_max, n=6)
-    x_dom = [x_min, x_max] if is_cloglog else [min(x_min, x_ticks[0]), max(x_max, x_ticks[-1])]
-
-    if y_domain is not None:
-        y_dom: list[float] | None = y_domain
+    if is_cloglog:
+        x_dom, x_ticks = nice_log_domain_and_ticks(max(x_min, 1e-8), x_max)
     else:
-        est_lo, est_hi = float(np.min(all_est_y_arr)), float(np.max(all_est_y_arr))
-        span = max(est_hi - est_lo, abs(est_hi) * 0.25, 0.5)
-        if ci_lo_parts:
-            all_ci_y_arr = np.concatenate(ci_lo_parts + ci_hi_parts)
-            ci_hi = float(np.quantile(all_ci_y_arr, 0.95))
-            ci_lo = float(np.quantile(all_ci_y_arr, 0.025)) if is_cloglog else 0.0
-            ci_min = float(np.min(all_ci_y_arr))
-            ci_max = float(np.max(all_ci_y_arr))
-            lo_lim = min(est_lo, max(ci_min, min(ci_lo, est_lo - 0.25 * span))) if is_cloglog else 0.0
-            hi_lim = max(est_hi, min(ci_max, max(ci_hi, est_hi + 0.25 * span)))
-        else:
-            lo_lim = est_lo - 0.1 * span if is_cloglog else 0.0
-            hi_lim = est_hi + 0.1 * span
-        y_dom = [lo_lim, hi_lim] if hi_lim > lo_lim else [lo_lim, lo_lim + 1.0]
+        x_ticks = [float(v) for v in jg.pretty_breaks(x_min, x_max, n=6)]
+        x_dom = [min(x_min, x_ticks[0]), max(x_max, x_ticks[-1])]
 
-    x_scale = alt.Scale(type="log", domain=x_dom) if is_cloglog else alt.Scale(domain=x_dom, nice=False)
-    y_scale = alt.Scale(domain=y_dom)
-    x_axis = alt.Axis(values=x_ticks) if x_ticks is not None else alt.Axis()
+    has_risk_panel = (
+        plot_risk_table
+        and not is_cloglog
+        and x_ticks is not None
+        and any(
+            [
+                risk_number_at_risk,
+                risk_cum_events,
+                risk_cum_censored,
+                risk_interval_events,
+                risk_interval_censored,
+            ]
+        )
+    )
+    if has_risk_panel and x_ticks is not None:
+        # Pad x-domain symmetrically so t=0 never collides with left row labels and max-t isn't clipped
+        x_span = max(float(x_ticks[-1]) - float(x_ticks[0]), 1.0)
+        x_pad = 0.045 * x_span
+        x_dom = [float(x_ticks[0]) - x_pad, float(x_ticks[-1]) + x_pad]
+
+    y_ticks_explicit: list[float] | None = None
+    if y_domain is not None:
+        y_dom: list[float] = list(y_domain)
+    else:
+        ci_lo_all = np.concatenate(ci_lo_parts) if ci_lo_parts else None
+        ci_hi_all = np.concatenate(ci_hi_parts) if ci_hi_parts else None
+        ci_t_all = np.concatenate(ci_t_parts) if ci_t_parts else None
+        ci_s_all = pl.concat(ci_s_parts).to_numpy() if ci_s_parts else None
+        lo_lim, hi_lim = plot_estimate_range(
+            all_est_y_arr,
+            ci_lo_all,
+            ci_hi_all,
+            bounded=False,
+            trim_lower=is_cloglog,
+            at=ci_t_all,
+            group=ci_s_all,
+        )
+        if not is_cloglog:
+            lo_lim = min(0.0, lo_lim)
+        if hi_lim <= lo_lim:
+            hi_lim = lo_lim + 1.0
+        y_ticks_explicit = [float(v) for v in jg.pretty_breaks(lo_lim, hi_lim, n=5)]
+        y_dom = [
+            0.0 if (not is_cloglog and y_ticks_explicit[0] >= 0.0) else min(lo_lim, y_ticks_explicit[0]),
+            max(hi_lim, y_ticks_explicit[-1]),
+        ]
+
+    x_scale = (
+        alt.Scale(type="log", domain=x_dom, nice=False)
+        if is_cloglog
+        else alt.Scale(domain=x_dom, zero=False, nice=False)
+    )
+    y_scale = alt.Scale(domain=y_dom, zero=False, nice=False)
+    x_axis = alt.Axis(values=x_ticks, title=x_title) if x_ticks is not None else alt.Axis(title=x_title)
+    y_axis = alt.Axis(values=y_ticks_explicit, title=y_title) if y_ticks_explicit is not None else alt.Axis(title=y_title)
 
     palette = jg.resolve_palette(color_palette) if has_strata else None
     if has_strata:
-        leg = None if plot_legend == "none" else alt.Legend(orient=plot_legend, title=strata_title)
+        leg = _build_survival_legend(plot_legend, strata_title, strata_order, width)
         if palette:
             pal_vals = [palette[i % len(palette)] for i in range(len(strata_order))]
             color_scale = alt.Scale(domain=strata_order, range=pal_vals)
@@ -867,9 +933,8 @@ def build_survival_plot(
     if plot_ci and ci_t_parts:
         ci_lo_arr = np.concatenate(ci_lo_parts)
         ci_hi_arr = np.concatenate(ci_hi_parts)
-        if y_dom is not None:
-            ci_lo_arr = np.clip(ci_lo_arr, y_dom[0], y_dom[1])
-            ci_hi_arr = np.clip(ci_hi_arr, y_dom[0], y_dom[1])
+        ci_lo_arr = np.clip(ci_lo_arr, y_dom[0], y_dom[1])
+        ci_hi_arr = np.clip(ci_hi_arr, y_dom[0], y_dom[1])
         df_ci = pl.DataFrame(
             {
                 "time": np.concatenate(ci_t_parts),
@@ -880,7 +945,7 @@ def build_survival_plot(
         )
         ci_enc: dict[str, Any] = {
             "x": alt.X("time:Q", title=x_title, scale=x_scale, axis=x_axis),
-            "y": alt.Y("y_lo:Q", title=y_title, scale=y_scale),
+            "y": alt.Y("y_lo:Q", title=y_title, scale=y_scale, axis=y_axis),
             "y2": alt.Y2("y_hi:Q"),
         }
         if fill_enc is not None:
@@ -893,7 +958,7 @@ def build_survival_plot(
 
     line_enc: dict[str, Any] = {
         "x": alt.X("time:Q", title=x_title, scale=x_scale, axis=x_axis),
-        "y": alt.Y("y:Q", title=y_title, scale=y_scale),
+        "y": alt.Y("y:Q", title=y_title, scale=y_scale, axis=y_axis),
         "tooltip": [
             alt.Tooltip("strata:N", title=strata_title) if has_strata else alt.Tooltip("time:Q", title=time_tt_title, format=".3f"),
             alt.Tooltip("time:Q", title=time_tt_title, format=".3f"),
@@ -918,7 +983,7 @@ def build_survival_plot(
         )
         cens_enc: dict[str, Any] = {
             "x": alt.X("time:Q", title=x_title, scale=x_scale, axis=x_axis),
-            "y": alt.Y("y:Q", title=y_title, scale=y_scale),
+            "y": alt.Y("y:Q", title=y_title, scale=y_scale, axis=y_axis),
             "tooltip": [
                 alt.Tooltip("time:Q", title=cens_tt_title, format=".3f"),
                 alt.Tooltip("y:Q", title=y_title, format=".4f"),
@@ -945,10 +1010,10 @@ def build_survival_plot(
             layers.append(
                 alt.Chart(df_qrule)
                 .mark_rule(strokeDash=[4, 4], opacity=0.55, clip=True)
-                .encode(y=alt.Y("y:Q", title=y_title, scale=y_scale))
+                .encode(y=alt.Y("y:Q", title=y_title, scale=y_scale, axis=y_axis))
             )
             if quantile_drop_rows:
-                y_base = y_dom[0] if y_dom is not None else 0.0
+                y_base = y_dom[0]
                 df_qdrop = pl.DataFrame(
                     [{"time": r["time"], "y0": y_base, "y1": q_y, "strata": r["strata"]} for r in quantile_drop_rows]
                 )
@@ -957,7 +1022,7 @@ def build_survival_plot(
                     .mark_rule(strokeDash=[4, 4], opacity=0.55, clip=True)
                     .encode(
                         x=alt.X("time:Q", title=x_title, scale=x_scale, axis=x_axis),
-                        y=alt.Y("y0:Q", title=y_title, scale=y_scale),
+                        y=alt.Y("y0:Q", title=y_title, scale=y_scale, axis=y_axis),
                         y2=alt.Y2("y1:Q"),
                     )
                 )
@@ -1045,18 +1110,35 @@ def build_survival_plot(
 
             if risk_rows:
                 df_risk = pl.DataFrame(risk_rows)
-                risk_height = max(44, 22 * len(row_order))
+                risk_height = max(54, 22 * len(row_order) + 14)
+                risk_title = "Number at Risk" if risk_number_at_risk else "Risk Table"
                 risk_chart = (
                     alt.Chart(df_risk)
-                    .mark_text(fontSize=11, clip=True)
+                    .mark_text(fontSize=10.5, baseline="middle", clip=False)
                     .encode(
-                        x=alt.X("time:Q", title=None, scale=x_scale, axis=alt.Axis(values=x_ticks, labels=False, ticks=False, domain=False)),
-                        y=alt.Y("row:N", sort=row_order, title=None, axis=alt.Axis(domain=False, ticks=False)),
+                        x=alt.X(
+                            "time:Q",
+                            title=None,
+                            scale=x_scale,
+                            axis=alt.Axis(values=x_ticks, labels=False, ticks=False, domain=False, grid=False),
+                        ),
+                        y=alt.Y(
+                            "row:N",
+                            sort=row_order,
+                            title=None,
+                            axis=alt.Axis(
+                                domain=False,
+                                ticks=False,
+                                grid=False,
+                                labelPadding=10,
+                                labelLimit=0,
+                            ),
+                        ),
                         text="text:N",
                     )
-                    .properties(width=width, height=risk_height)
+                    .properties(width=width, height=risk_height, title=risk_title)
                 )
-                return alt.vconcat(main_chart, risk_chart, spacing=6)
+                return alt.vconcat(main_chart, risk_chart, spacing=8).resolve_scale(x="shared")
 
     return main_chart
 
