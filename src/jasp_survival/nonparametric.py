@@ -671,9 +671,13 @@ def _transform_survival_y(
 
     if plot_type == "cumulativeHazard":
         with np.errstate(divide="ignore", invalid="ignore"):
-            y = np.where(surv > 0.0, -np.log(np.clip(surv, 1e-15, 1.0)), np.nan)
-            lo = np.where(upper > 0.0, -np.log(np.clip(upper, 1e-15, 1.0)), np.nan)
-            hi = np.where(lower > 0.0, -np.log(np.clip(lower, 1e-15, 1.0)), np.nan)
+            y = np.where(
+                surv > 0.0,
+                np.maximum(-np.log(np.clip(surv, 1e-15, 1.0)), 0.0),
+                np.where(surv == 0.0, np.inf, np.nan),
+            )
+            lo = np.where(upper > 0.0, np.maximum(-np.log(np.clip(upper, 1e-15, 1.0)), 0.0), np.nan)
+            hi = np.where(lower > 0.0, np.maximum(-np.log(np.clip(lower, 1e-15, 1.0)), 0.0), np.nan)
         return y, lo, hi, "Cumulative Hazard", None, 0.0
 
     if plot_type == "complementaryLogLog":
@@ -749,6 +753,7 @@ def build_survival_plot(
     has_strata = len(curves) > 1 or (len(curves) == 1 and curves[0].get("label") is not None)
     strata_order = [str(c["label"]) for c in curves if c.get("label") is not None]
     is_cloglog = plot_type == "complementaryLogLog"
+    is_cumhaz = plot_type == "cumulativeHazard"
     x_title = format_time_label("Time (log scale)" if is_cloglog else "Time", time_unit)
     time_tt_title = format_time_label("Time", time_unit)
     cens_tt_title = format_time_label("Censored Time", time_unit)
@@ -792,7 +797,9 @@ def build_survival_plot(
             lo_ext = y_lo[valid]
             hi_ext = y_hi[valid]
 
-        fin_step = np.isfinite(t_ext) & np.isfinite(y_ext)
+        fin_step = np.isfinite(t_ext) & (
+            (np.isfinite(y_ext) | np.isposinf(y_ext)) if is_cumhaz else np.isfinite(y_ext)
+        )
         if np.any(fin_step):
             t_st = t_ext[fin_step]
             y_st = y_ext[fin_step]
@@ -801,7 +808,7 @@ def build_survival_plot(
             step_s_parts.append(pl.repeat(lbl, len(t_st), eager=True))
 
             if plot_ci:
-                fin_ci = fin_step & np.isfinite(lo_ext) & np.isfinite(hi_ext)
+                fin_ci = np.isfinite(t_ext) & np.isfinite(y_ext) & np.isfinite(lo_ext) & np.isfinite(hi_ext)
                 if np.any(fin_ci):
                     t_c = t_ext[fin_ci]
                     ci_t_parts.append(t_c)
@@ -837,14 +844,8 @@ def build_survival_plot(
         )
 
     all_x_arr = np.concatenate(step_t_parts)
-    all_est_y_arr = np.concatenate(step_y_parts)
-    df_step = pl.DataFrame(
-        {
-            "time": all_x_arr,
-            "y": all_est_y_arr,
-            "strata": pl.concat(step_s_parts),
-        }
-    )
+    all_est_y_raw = np.concatenate(step_y_parts)
+    fin_est_y_arr = all_est_y_raw[np.isfinite(all_est_y_raw)]
 
     # Determine clean axis domains (keeping smooth CI ribbons unclipped while guarding explosions)
     x_min_raw = float(np.min(all_x_arr))
@@ -886,15 +887,18 @@ def build_survival_plot(
         ci_hi_all = np.concatenate(ci_hi_parts) if ci_hi_parts else None
         ci_t_all = np.concatenate(ci_t_parts) if ci_t_parts else None
         ci_s_all = pl.concat(ci_s_parts).to_numpy() if ci_s_parts else None
-        lo_lim, hi_lim = plot_estimate_range(
-            all_est_y_arr,
-            ci_lo_all,
-            ci_hi_all,
-            bounded=False,
-            trim_lower=is_cloglog,
-            at=ci_t_all,
-            group=ci_s_all,
-        )
+        if len(fin_est_y_arr) > 0:
+            lo_lim, hi_lim = plot_estimate_range(
+                fin_est_y_arr,
+                ci_lo_all,
+                ci_hi_all,
+                bounded=False,
+                trim_lower=is_cloglog,
+                at=ci_t_all,
+                group=ci_s_all,
+            )
+        else:
+            lo_lim, hi_lim = 0.0, 1.0
         if not is_cloglog:
             lo_lim = min(0.0, lo_lim)
         if hi_lim <= lo_lim:
@@ -904,6 +908,17 @@ def build_survival_plot(
             0.0 if (not is_cloglog and y_ticks_explicit[0] >= 0.0) else min(lo_lim, y_ticks_explicit[0]),
             max(hi_lim, y_ticks_explicit[-1]),
         ]
+
+    # Clamp terminal +inf cumulative hazard (when S(t) -> 0) to y_dom[1] so step-after
+    # draws the horizontal plateau up to the final event time and vertical jump to the top edge
+    all_est_y_arr = np.where(np.isposinf(all_est_y_raw), y_dom[1], all_est_y_raw)
+    df_step = pl.DataFrame(
+        {
+            "time": all_x_arr,
+            "y": all_est_y_arr,
+            "strata": pl.concat(step_s_parts),
+        }
+    )
 
     x_scale = (
         alt.Scale(type="log", domain=x_dom, nice=False)

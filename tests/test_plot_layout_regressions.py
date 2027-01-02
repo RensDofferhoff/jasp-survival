@@ -269,3 +269,52 @@ def test_recurrent_probability_plot_grid_is_themefree():
     # Must NOT hardcode gridColor or gridOpacity so @jasp/results-core Dark theme applies cleanly
     assert "gridColor" not in x_ax
     assert "gridOpacity" not in x_ax
+
+
+def test_np_cumhaz_preserves_terminal_zero_survival_step_without_truncation():
+    """When S(t) drops to 0 at final event time, cumhaz keeps the terminal step clamped to y_dom[1]."""
+    df = pl.DataFrame(
+        {
+            "time": [10.0, 20.0, 40.0, 59.5, 64.0, 15.0, 35.0, 60.0, 90.0, 117.0],
+            "status": ["Event", "Event", "Event", "Event", "Event", "Event", "Event", "Event", "Censored", "Censored"],
+            "group": pl.Series(
+                "group",
+                ["A", "A", "A", "A", "A", "B", "B", "B", "B", "B"],
+                dtype=pl.Enum(["A", "B"]),
+            ),
+        }
+    )
+    res = run(
+        non_parametric_survival_analysis,
+        df,
+        {
+            "timeToEvent": {"types": ["scale"], "value": "time"},
+            "eventStatus": {"types": ["nominal"], "value": "status"},
+            "eventIndicator": "Event",
+            "strata": {"types": ["nominal"], "value": ["group"]},
+            "plot": True,
+            "plotType": "cumulativeHazard",
+            "plotCi": True,
+            "plotLegend": "bottom",
+        },
+    )
+    assert_valid_document(res.document)
+    spec = _find_all_plots(res.document.nodes)[0].spec
+    line_layer = [l for l in spec["layer"] if (l.get("mark") or {}).get("type") == "line"][0]
+    y_dom = line_layer["encoding"]["y"]["scale"]["domain"]
+    ds_name = line_layer["data"]["name"]
+    rows = spec["datasets"][ds_name]
+
+    # Stratum A reaches S(64.0) = 0; must NOT truncate at 59.5
+    rows_a = [r for r in rows if r["strata"] == "group=A"]
+    times_a = [r["time"] for r in rows_a]
+    assert 59.5 in times_a
+    assert 64.0 in times_a
+    pt_59 = [r for r in rows_a if r["time"] == 59.5][0]
+    pt_64 = [r for r in rows_a if r["time"] == 64.0][0]
+    # S(59.5) = 1/5 = 0.2 -> -log(0.2) = log(5)
+    assert pt_59["y"] == pytest.approx(-np.log(0.2), rel=1e-9)
+    # S(64.0) = 0 -> clamped cleanly to top of finite y_dom
+    assert np.isfinite(pt_64["y"])
+    assert pt_64["y"] == pytest.approx(y_dom[1])
+    assert all(np.isfinite(r["y"]) for r in rows)
